@@ -323,7 +323,8 @@ def read_design(path: str, components: list[str] | None = None, sections: list[s
 
 @tool(READ_ONLY)
 def check_design(path: str, paths: list[dict] | None = None, allow_unconnected: list[str] | None = None) -> dict:
-    """Static checks on a saved design: unique names, unconnected pins, stored values have positions,
+    """Static checks on a saved design: every wire and signal name really connected in Designer (not only
+    drawn), unique names, unconnected pins, stored values have positions,
     and signal-path rules over the actual wiring, e.g.
     {"from": "FLEX_IN.out.3", "to": "USB_TX_CONF", "expect": false, "via": [...], "name": "..."}.
     'to' can be a component or a pin. An AEC's Reference input counts as subtracted, not passed on.

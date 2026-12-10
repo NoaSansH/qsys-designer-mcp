@@ -248,7 +248,8 @@ Plugin blocks keep working in a saved design: their code is in the file, so thei
 Two tools check a built design:
 
 - `read_design` reads a saved file back.
-- `check_design` runs static checks on it: unique names, unconnected pins, stored positions, and signal paths. Signal paths are written as `{"from": "FLEX_IN.out.3", "to": "USB_TX_CONF", "expect": false}`, with optional `via: [...]`. An AEC's Reference input counts as subtracted, not passed through.
+- `build_design` and `edit_design` read the file back and return `connections`: how many wires and signal names are drawn, how many Designer really connects, and those it does not (`not_connected` must be empty). `edit_design` repairs designs built before 0.7.2, whose wires were only drawn.
+- `check_design` runs static checks on it: every wire and signal name connected in Designer, unique names, unconnected pins, stored positions, and signal paths. Signal paths are written as `{"from": "FLEX_IN.out.3", "to": "USB_TX_CONF", "expect": false}`, with optional `via: [...]`. An AEC's Reference input counts as subtracted, not passed through.
 
 Other checks and documents:
 

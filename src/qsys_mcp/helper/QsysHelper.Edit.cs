@@ -16,7 +16,8 @@ static partial class QsysHelper
         var path = Path.GetFullPath((string)req["path"]);
         var outPath = Path.GetFullPath((string)req["out_path"] ?? path);
         var doc = Q.Load(path);
-        AttachAll(doc);   // pins only list their wires once the page's elements are attached
+        AttachAll(doc);
+        int repaired = ConnectWires(doc);   // designs built before 0.7.2 have wires that are only drawn
         var manager = EnsureManager();
         Q.Call(manager, "StartOperation");
         var ctx = ContextOf(doc);
@@ -36,8 +37,9 @@ static partial class QsysHelper
         }
         EndOperation(manager);
         AttachAll(doc);
+        ConnectWires(doc);
         Save(doc, outPath);
-        return new JObject { { "path", outPath }, { "applied", done }, { "warnings", ctx.Warnings } };
+        return new JObject { { "path", outPath }, { "applied", done }, { "wires_repaired", repaired }, { "warnings", ctx.Warnings } };
     }
 
     // controls: {path, components?: [names]} - every control of the blocks (id, name, type, range, pins)
@@ -365,7 +367,7 @@ static partial class QsysHelper
         }
     }
 
-    // Wires are found on the pages: a loaded design's pins don't list them. A wire may be stored either way round.
+    // Wires are found on the pages. A wire may be stored either way round.
     static List<object> WiresOf(Ctx ctx, object pin)
     {
         return ctx.Pages.Values.SelectMany(pg => Q.L(Q.Get(pg, "AllChildren"))).Where(w => w.GetType().Name == "Wire" &&
@@ -390,9 +392,12 @@ static partial class QsysHelper
 
     static void RemoveElement(Ctx ctx, object el)
     {
-        foreach (var page in ctx.Pages.Values)
-            foreach (var layer in Q.L(Q.Get(page, "Layers")))
-                if (Q.L(Q.Get(layer, "Children")).Contains(el)) { Q.Call(layer, "RemoveChild", el); return; }
-        throw new Exception("element not found on any page");
+        var layer = ctx.Pages.Values.SelectMany(pg => Q.L(Q.Get(pg, "Layers"))).FirstOrDefault(l => Q.L(Q.Get(l, "Children")).Contains(el));
+        if (layer == null) throw new Exception("element not found on any page");
+        Q.Call(layer, "RemoveChild", el);
+        // a wire left in its pins' lists would go on connecting them, with nothing drawn
+        if (el.GetType().Name == "Wire")
+            foreach (var p in new[] { Q.Get(el, "PinA"), Q.Get(el, "PinB") })
+                if (p != null && Q.L(Q.Get(p, "Wires")).Contains(el)) PinWireSet(p, "Remove", el);
     }
 }

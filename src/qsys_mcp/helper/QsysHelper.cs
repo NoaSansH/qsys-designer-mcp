@@ -142,6 +142,50 @@ static partial class QsysHelper
                     if (!(bool)Q.Get(el, "IsAttached")) Q.Call(el, "Attach");
     }
 
+    static List<object> AllWires(object doc)
+    {
+        return Q.L(Q.Get(doc, "Pages")).SelectMany(pg => Q.L(Q.Get(pg, "AllChildren"))).Where(x => x.GetType().Name == "Wire").ToList();
+    }
+
+    static void PinWireSet(object pin, string method, object wire)
+    {
+        var set = Q.Get(pin, "Wires");
+        set.GetType().GetMethods(Q.All).First(m => m.Name == method && m.GetParameters().Length == 1 &&
+            m.GetParameters()[0].ParameterType.IsInstanceOfType(wire)).Invoke(set, new[] { wire });
+    }
+
+    // Designer connects two pins through each pin's own list of wires; PinA and PinB only draw the line.
+    // Lists every wire on both its pins, and returns how many wires were drawn but not connected.
+    // Call outside an operation.
+    static int ConnectWires(object doc)
+    {
+        var missing = AllWires(doc).SelectMany(w => new[] { Q.Get(w, "PinA"), Q.Get(w, "PinB") }
+            .Where(p => p != null && !Q.L(Q.Get(p, "Wires")).Contains(w)).Select(p => Tuple.Create(p, w))).ToList();
+        if (missing.Count == 0) return 0;
+        var manager = EnsureManager();
+        Q.Call(manager, "StartOperation");
+        foreach (var m in missing) PinWireSet(m.Item1, "Add", m.Item2);
+        EndOperation(manager);
+        return missing.Select(m => m.Item2).Distinct().Count();
+    }
+
+    // What feeds each input according to Designer's own extraction (what it compiles for the Core), not
+    // according to what is drawn: {"SOURCE.out.N", "BLOCK.in.N"} pairs.
+    static JArray CompiledLinks(Dictionary<object, string> pinRef)
+    {
+        var net = Q.Asm.GetType("QSC.QSys.Extract.DesignNet", false) ?? Q.T("QSC.QSys.Design.Extract.DesignNet");   // 10.x, 9.x
+        var connected = net.GetMethod("GetConnectedPinsWithoutInternal", Q.All);
+        if (connected == null) throw new Exception("this Designer version has no DesignNet.GetConnectedPinsWithoutInternal");
+        var res = new JArray();
+        foreach (var kv in pinRef.Where(k => Q.F(k.Key, "Direction").ToString() == "Input"))
+            foreach (var p in Q.L(connected.Invoke(null, new[] { kv.Key })))
+            {
+                string source;
+                if (Q.F(p, "Direction").ToString() == "Output" && pinRef.TryGetValue(p, out source)) res.Add(new JArray(source, kv.Value));
+            }
+        return res;
+    }
+
     static void Save(object doc, string path) { Q.Call(Q.T("QSC.QSys.Design.FileIO"), "SaveImp", path, doc); }
 
     static string DesignerVersion() { return Q.Asm.GetName().Version.ToString(); }
@@ -661,6 +705,7 @@ static partial class QsysHelper
 
         EndOperation(manager);
         AttachAll(doc);
+        ConnectWires(doc);
         Save(doc, path);
         return new JObject {
             { "path", path }, { "bytes", new FileInfo(path).Length }, { "designer_version", DesignerVersion() },
@@ -1330,6 +1375,7 @@ static partial class QsysHelper
                 ((JArray)res["wires"]).Add(new JArray(Ref(src), Ref(p)));
             }
         res["signal_links"] = links;
+        res["compiled_links"] = CompiledLinks(pinRef);
         var byId = comps.ToDictionary(c => Convert.ToString(Q.Get(c, "Id")), c => c);
         var ucis = new JArray();
         foreach (var panel in Q.L(Q.Get(doc, "WebPanels")))

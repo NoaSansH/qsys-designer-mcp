@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.2 (2026-12-10)
+
+- **Wires built by `build_design` and `edit_design` were drawn but connected nothing** (signal names were fine): Designer connects pins through each pin's own list of wires, which was left empty. They are now connected. `edit_design` also repairs the wires of a design built with an earlier version (`wires_repaired`), and a removed wire no longer stays connected without being drawn.
+- `check_design` compares every wire and signal name with what Designer connects when it compiles the design, and `build_design` / `edit_design` report it (`connections`: drawn, connected, not_connected). Neither Designer's Check Design nor emulation shows this defect.
+
 ## 0.7.1 (2026-10-22)
 
 - CI can be started by hand from the Actions tab (Run workflow). First release published by the CI with its package.

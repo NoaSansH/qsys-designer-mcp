@@ -284,7 +284,7 @@ def build(spec: dict, path: str, overwrite: bool = False, designer_version: str 
         res["next_step"] = ("Some stored values use an assumed taper. Run calibrate_values on this file to measure "
                             "them on the engine (needs Designer's emulator), or check them at runtime over QRC.")
     res.pop("values", None) if len(res.get("values", [])) > 200 else None
-    return res
+    return _with_connections(res, path, designer_version)
 
 
 EDIT_OPS = {"set_value", "set_values", "set_property", "move", "set_label", "set_access", "rename", "set_lua", "add_control_pins",
@@ -332,7 +332,7 @@ def edit(path: str, ops: list[dict], out_path: str | None = None, base_dir: str 
     req = {"command": "edit", "path": path, "ops": ops, "positions": headless.load_positions(inst)}
     if out_path:
         req["out_path"] = os.path.abspath(out_path)
-    return headless.run(req, inst)
+    return _with_connections(headless.run(req, inst), out_path or path)
 
 
 def read(path: str, designer_version: str | None = None) -> dict:
@@ -343,6 +343,29 @@ def read(path: str, designer_version: str | None = None) -> dict:
     out = headless.run({"command": "read", "path": path}, inst)
     out["saved_by"] = headless.file_designer_version(path)
     return out
+
+
+def connections(design: dict) -> dict:
+    """The inputs fed by a wire or a signal name in the drawing, against what Designer really connects
+    when it compiles the design (compiled_links). A wire can be drawn and connect nothing."""
+    compiled = {tuple(x) for x in design["compiled_links"]}
+    drawn = set()
+    for a, b in design["wires"]:
+        if ".in." in a and ".out." in b:     # a wire may be stored either way round
+            a, b = b, a
+        if ".out." in a and ".in." in b:     # ends on something other than a block's pin aren't judged here
+            drawn.add((a, b))
+    dead = sorted(drawn - compiled)
+    return {"drawn": len(drawn), "connected": len(drawn) - len(dead), "not_connected": [f"{a} -> {b}" for a, b in dead]}
+
+
+def _with_connections(res: dict, path: str, designer_version: str | None = None) -> dict:
+    """Read the file just written and report its real connections in the result."""
+    res["connections"] = connections(read(path, designer_version))
+    dead = res["connections"]["not_connected"]
+    if dead:
+        res.setdefault("warnings", []).append(f"{len(dead)} connections are drawn but Designer does not connect them: " + ", ".join(dead[:10]))
+    return res
 
 
 def summarise(design: dict, components: list[str] | None = None, include: set[str] | None = None) -> dict:
@@ -431,6 +454,11 @@ def check(design: dict, paths: list[dict] | None = None, allow_unconnected: list
     names = [c["name"] for c in design["components"]]
     dupes = sorted({n for n in names if names.count(n) > 1})
     results.append({"check": "component names unique", "pass": not dupes, "detail": dupes or f"{len(names)} names"})
+
+    if "compiled_links" in design:
+        conn = connections(design)
+        results.append({"check": "every wire and signal name is connected in Designer", "pass": not conn["not_connected"],
+                        "detail": conn["not_connected"][:60] or f"{conn['connected']} of {conn['drawn']} connections"})
 
     connected = {p for w in design["wires"] for p in w}
     allowed = set()
