@@ -71,3 +71,14 @@ def test_verdict():
     assert delivery.verdict(f) == {"verdict": "ok", "blocking": 0, "warnings": 1}
     f.append(delivery.finding("blocking", "uci", "z"))
     assert delivery.verdict(f)["verdict"] == "to fix"
+
+
+def test_every_room_mode_becomes_a_scenario():
+    from qsys_mcp import roombrief
+    spec = roombrief.build({"type": "meeting"})["spec"]
+    logic = [(c["name"], c["room_logic"]) for c in spec["components"] if "room_logic" in c]
+    steps = delivery.logic_steps(logic)
+    pressed = [s["set"]["control"] for s in steps if "set" in s]
+    assert pressed == ["Mode_Meeting", "Mode_Off"]                       # the start mode last
+    assert {"component": "MIC_MUTE", "control": "mute", "value": True, "tolerance": 0.05} in [s.get("expect") for s in steps]
+    assert delivery.IO_CLASSES.match("io_card_flex_in_core_8flex") and not delivery.IO_CLASSES.match("mixer")

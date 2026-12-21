@@ -124,6 +124,32 @@ def auto_steps(design: dict, snapshots: dict) -> list[dict]:
     return steps
 
 
+IO_CLASSES = re.compile(r"^(io_card|usb_|soft_dante|aes67|hid|device_.*bridge|.*_io_)", re.I)
+
+
+def logic_steps(logics: list[tuple[str, dict]]) -> list[dict]:
+    """Scenario steps from each room logic: press every mode, then expect what the mode sets on the DSP
+    (its set list, the volumes' and the mics' mutes) and the mode's own button lit."""
+    from qsys_mcp import roomlogic
+    steps = []
+    for name, cfg in logics:
+        st = roomlogic.settings(cfg)
+        states, _ = roomlogic.mode_states(cfg)
+        order = [m for m in st["modes"] if m["name"] != st.get("start_mode")] + \
+                [m for m in st["modes"] if m["name"] == st.get("start_mode")]
+        for m in order:
+            label = f"{name} mode {m['name']}"
+            steps += [{"set": {"component": name, "control": m["button"], "value": 1}, "label": label},
+                      {"wait": 0.5},
+                      {"expect": {"component": name, "control": m["button"], "value": True}, "label": f"{label}: button lit"}]
+            for key, v in list(states[f"mode {m['name']}"].items())[:MAX_SNAPSHOT_CHECKS]:
+                comp, _, control = key.partition(".")
+                exp = {"component": comp, "control": control}
+                exp.update(string=v) if isinstance(v, str) else exp.update(value=v, tolerance=0.05)
+                steps.append({"expect": exp, "label": f"{label}: {key}"})
+    return steps
+
+
 def verdict(findings: list[dict]) -> dict:
     blocking = [f for f in findings if f["severity"] == "blocking"]
     warnings = [f for f in findings if f["severity"] == "warning"]
@@ -177,7 +203,7 @@ async def deliver(designer, emulator, path: str, spec: dict | None = None, overw
     from qsys_mcp import live, runtime
     path = os.path.abspath(path)
     findings, stages = [], {}
-    modes, idle = {}, []
+    modes, idle, logics, driven = {}, [], [], {}
     if spec is not None:
         from qsys_mcp import roomlogic
         roles = {**(spec.get("roles") or {}), **(roles or {})} or None
@@ -187,6 +213,9 @@ async def deliver(designer, emulator, path: str, spec: dict | None = None, overw
                 m, i = roomlogic.mode_states(c["room_logic"])
                 modes.update(m)
                 idle += i
+                logics.append((c.get("name") or "ROOM_CONTROL", c["room_logic"]))
+                for b, ctls in roomlogic.blocks_used(c["room_logic"]).items():
+                    driven.setdefault(b, set()).update(ctls)
 
         built = designs.build(spec, path, overwrite, designer_version, spec_dir)
         stages["build"] = {"connections": built.get("connections"), "value_sources": built.get("value_sources")}
@@ -198,7 +227,9 @@ async def deliver(designer, emulator, path: str, spec: dict | None = None, overw
     elif not os.path.isfile(path):
         raise FileNotFoundError(path)
 
-    design, snaps, more, st = static_stages(path, paths, allow_unconnected, roles, modes, idle)
+    io_blocks = [c["name"] for c in designs.read(path)["components"] if IO_CLASSES.match(c["class"])]
+    spare = list(allow_unconnected or []) + io_blocks          # a Core's spare I/O channels are not a fault
+    design, snaps, more, st = static_stages(path, paths, spare, roles, modes, idle)
     findings += more
     stages.update(st)
 
@@ -216,7 +247,7 @@ async def deliver(designer, emulator, path: str, spec: dict | None = None, overw
         except Exception as e:
             findings.append(finding("blocking", "designer_check", f"Designer's Check Design could not run: {e}"))
 
-        todo = (auto_steps(design, snaps) if auto_scenarios else []) + list(steps or [])
+        todo = (auto_steps(design, snaps) + logic_steps(logics) if auto_scenarios else []) + list(steps or [])
         try:
             run = await runtime.emulate(designer, emulator, path, test_copy=True, discard_changes=discard_changes)
             if not run.get("emulating"):
@@ -228,8 +259,14 @@ async def deliver(designer, emulator, path: str, spec: dict | None = None, overw
                     cmp = await live.compare(emulator, design)
                     stages["stored_values"] = {"checked": cmp["checked"], "differences": len(cmp["differences"])}
                     for d in cmp["differences"]:
-                        findings.append(finding("blocking", "stored_values",
-                                                f"{d['component']}.{d['control']} comes up as {d['core']}, stored {d['file']}"))
+                        what = f"{d['component']}.{d['control']} comes up as {d['core']}, stored {d['file']}"
+                        if d["control"] in driven.get(d["component"], set()):
+                            continue                  # the room logic sets it at start (its start mode)
+                        if re.search(r"flex_output_enable|phantom|preamp", d["control"]):
+                            findings.append(finding("warning", "stored_values", what + " (I/O hardware setting: the "
+                                                    "emulator may not report it; check it on the Core)"))
+                        else:
+                            findings.append(finding("blocking", "stored_values", what))
                     if todo:
                         res = await runtime.run_steps(emulator, todo)
                         stages["scenario"] = {"checks": res["checks"], "passed": res["passed"], "failed": res["failed"]}

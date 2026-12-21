@@ -308,22 +308,22 @@
   [
    "LIM.out.1",
    "SPK.in.${SPK_L}",
-   "Spk L"
+   "Amp L"
   ],
   [
    "LIM.out.2",
    "SPK.in.${SPK_R}",
-   "Spk R"
+   "Amp R"
   ],
   [
    "LIM.out.1",
    "REF_SUM.in.1",
-   "Spk L"
+   "Amp L"
   ],
   [
    "LIM.out.2",
    "REF_SUM.in.2",
-   "Spk R"
+   "Amp R"
   ],
   [
    "REF_SUM.out.1",

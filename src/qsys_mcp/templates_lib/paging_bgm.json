@@ -5,8 +5,8 @@
   "BGM": 1,
   "PAGE": 2,
   "OUTPUTS": "Flex Out",
-  "Z1": 1,
-  "Z2": 2
+  "Z1": 3,
+  "Z2": 4
  },
  "param_help": {
   "INPUTS": "Core placeable for the sources",

@@ -104,6 +104,6 @@ def test_divisible_combined_never_sums_two_programs():
 
 def test_dante_meeting_names_its_reference_and_a_call_wakes_the_room():
     out = roombrief.build({"type": "meeting", "mics": "dante"})
-    assert out["spec"]["roles"] == {"aec_reference": "REF.in.1"}
+    assert out["spec"]["roles"] == {"aec_reference": "REF.in.1", "mics": ["MIC"]}
     logic = next(c for c in out["spec"]["components"] if "room_logic" in c)["room_logic"]
     assert logic["mic_mute"]["wake_mode"] == "Meeting"

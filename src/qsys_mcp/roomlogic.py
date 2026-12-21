@@ -273,14 +273,14 @@ refresh = function()
     Controls["Volume_" .. v.suffix].Value = clamp(block(v.block)[v.gain].Value, v.min, v.max)
     Controls["Mute_" .. v.suffix].Boolean = block(v.block)[v.mute].Boolean
   end
-  if REGLAGES.mic_mute then Controls.MicMute.Boolean = micMuted() end
+  if REGLAGES.mic_mute then Controls["MicMute"].Boolean = micMuted() end
   local s = REGLAGES.sources
   if s then
     local now = block(s.block)[s.control]
     for i, c in ipairs(s.choices) do
       local on = (type(c.value) == "number" and now.Value == c.value) or now.String == tostring(c.value)
       Controls["Source_" .. i].Boolean = on
-      if on then Controls.Source.String = c.label end
+      if on then Controls["Source"].String = c.label end
     end
   end
 end
@@ -315,7 +315,7 @@ end
 
 if REGLAGES.mic_mute then
   local mm = REGLAGES.mic_mute
-  Controls.MicMute.EventHandler = function(c)
+  Controls["MicMute"].EventHandler = function(c)
     if idle() and not c.Boolean then message(REGLAGES.texts.idle_mic) else setMicMute(c.Boolean) end
     refresh()
   end

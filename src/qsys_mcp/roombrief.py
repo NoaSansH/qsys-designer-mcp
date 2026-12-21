@@ -121,7 +121,7 @@ def _meeting(brief: dict, words: dict):
                "on site: phantom power and preamp gain per mic (speech around -20 dBFS average), an HPF at 80-100 Hz "
                "before the AEC if the room is boomy, AEC NLP and noise reduction"
                + (", the mic's own AEC set to use the REF Dante channel, at the lowest Dante latency" if dante else "")]
-    return spec, logic, summary, ({"aec_reference": "REF.in.1"} if dante else {})
+    return spec, logic, summary, ({"aec_reference": "REF.in.1", "mics": ["MIC"]} if dante else {})
 
 
 def _divisible(brief: dict, words: dict):
