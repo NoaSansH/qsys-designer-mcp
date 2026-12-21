@@ -69,3 +69,15 @@ def test_remove_inventory_and_snapshot_bank(inst, tmp_path):
     back = designs.read(str(out))
     assert "Cam" not in [i["name"] for i in back.get("inventory", [])]
     assert "Modes" not in [b["name"] for b in back.get("snapshot_banks", [])]
+
+
+@needs_designer
+@each_version
+def test_deliver_static_stages_on_a_built_design(inst, tmp_path):
+    import asyncio
+    from qsys_mcp import delivery
+    out = tmp_path / "t.qsys"
+    res = asyncio.run(delivery.deliver(None, None, str(out), SPEC, designer_version=inst.version,
+                                       allow_unconnected=["A", "B", "C", "D"], in_designer=False))
+    assert res["verdict"] == "ok", res["findings"]
+    assert res["stages"]["check_design"]["failed"] == 0 and res["stages"]["bindings"] == {"uci_problems": 0, "script_problems": 0}

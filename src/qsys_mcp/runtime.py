@@ -233,40 +233,49 @@ async def run_scenario(designer: Designer, qrc: QrcClient, path: str, steps: lis
     run = await emulate(designer, qrc, path, test_copy=True, discard_changes=discard_changes)
     if not run.get("emulating"):
         return {"path": path, "stopped_at": "emulate", **run}
-    results, failed = [], 0
     try:
         await asyncio.sleep(2)   # let scripts start
-        for i, s in enumerate(steps):
-            label = s.get("label") or ""
-            if "set" in s:
-                a = s["set"]
-                await qrc.set(a["component"], a["control"], a["value"])
-                await asyncio.sleep(0.3)
-                results.append({"step": i, "label": label, "set": f"{a['component']}.{a['control']}={a['value']}"})
-            elif "load" in s:
-                a = s["load"]
-                await qrc.set(a["controller"], f"load_{a['snapshot']}", 1)
-                await asyncio.sleep(1.0)
-                results.append({"step": i, "label": label, "load": f"{a['controller']} {a['snapshot']}"})
-            elif "wait" in s:
-                await asyncio.sleep(float(s["wait"]))
-            else:
-                a = s["expect"]
-                c = await _control(qrc, a["component"], a["control"])
-                if "string" in a:
-                    ok, got, want = c.get("String") == a["string"], c.get("String"), a["string"]
-                else:
-                    want, got = a["value"], c.get("Value")
-                    ok = _close_enough(got, want, float(a.get("tolerance", 1e-3)))
-                failed += not ok
-                results.append({"step": i, "label": label, "expect": f"{a['component']}.{a['control']}", "want": want,
-                                "got": got, "string": c.get("String"), "pass": ok})
+        res = await run_steps(qrc, steps)
     finally:
         if not keep_running:
             await asyncio.to_thread(designer.stop)
             await asyncio.to_thread(designer.close_designs, True)   # our own test copy
+    return {"path": path, **res}
+
+
+async def run_steps(qrc: QrcClient, steps: list[dict]) -> dict:
+    """Run scenario steps against a running design; every expect is reported, failures don't stop the run."""
+    results, failed = [], 0
+    for i, s in enumerate(steps):
+        label = s.get("label") or ""
+        if "set" in s:
+            a = s["set"]
+            await qrc.set(a["component"], a["control"], a["value"])
+            await asyncio.sleep(0.3)
+            results.append({"step": i, "label": label, "set": f"{a['component']}.{a['control']}={a['value']}"})
+        elif "load" in s:
+            a = s["load"]
+            await qrc.set(a["controller"], f"load_{a['snapshot']}", 1)
+            await asyncio.sleep(1.0)
+            results.append({"step": i, "label": label, "load": f"{a['controller']} {a['snapshot']}"})
+        elif "wait" in s:
+            await asyncio.sleep(float(s["wait"]))
+        else:
+            a = s["expect"]
+            try:
+                c = await _control(qrc, a["component"], a["control"])
+            except QrcError as e:
+                c = {"String": f"(error: {e})"}
+            if "string" in a:
+                ok, got, want = c.get("String") == a["string"], c.get("String"), a["string"]
+            else:
+                want, got = a["value"], c.get("Value")
+                ok = _close_enough(got, want, float(a.get("tolerance", 1e-3)))
+            failed += not ok
+            results.append({"step": i, "label": label, "expect": f"{a['component']}.{a['control']}", "want": want,
+                            "got": got, "string": c.get("String"), "pass": ok})
     checks = [r for r in results if "pass" in r]
-    return {"path": path, "checks": len(checks), "passed": len(checks) - failed, "failed": failed,
+    return {"checks": len(checks), "passed": len(checks) - failed, "failed": failed,
             "failures": [r for r in checks if not r["pass"]], "steps": results}
 
 

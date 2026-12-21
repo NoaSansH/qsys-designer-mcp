@@ -26,9 +26,10 @@ mcp = MCPServer(
     instructions=(
         "Unofficial tools for building and testing Q-SYS designs. Workflow: read qsys://spec-format, "
         "use probe_components to learn the classes you need (properties, pins, controls), write a spec, "
-        "build_design to a NEW file, read_design + check_design to verify what was saved, then "
-        "emulate_design and the qrc_* tools (qrc_get, qrc_set, qrc_mixer, qrc_snapshot, qrc_watch) to test control logic. calibrate_values measures stored "
-        "values on the engine. Never overwrite an existing design unless the user asked for that. "
+        "deliver_design to a NEW file (it builds, checks, audits, runs Check Design, emulates and tests, and "
+        "says what blocks); fix every blocking finding and deliver again until the verdict is ok. "
+        "emulate_design and the qrc_* tools (qrc_get, qrc_set, qrc_mixer, qrc_snapshot, qrc_watch) explore a "
+        "running design by hand. calibrate_values measures stored values on the engine. Never overwrite an existing design unless the user asked for that. "
         "Emulation has no audio: report signal paths as statically verified, not as heard. "
         "Read qsys://lua-api before writing Lua and qsys://design-guide before reviewing a design."
     ),
@@ -367,6 +368,26 @@ def check_design(path: str, paths: list[dict] | None = None, allow_unconnected: 
     'to' can be a component or a pin. An AEC's Reference input counts as subtracted, not passed on.
     allow_unconnected lists pins or components whose spare pins are intended."""
     return designs.check(designs.read(path), paths, allow_unconnected)
+
+
+@tool(WRITES_FILE)
+async def deliver_design(path: str, spec: dict | None = None, overwrite: bool = False, in_designer: bool = True,
+                         steps: list[dict] | None = None, auto_scenarios: bool = True, paths: list[dict] | None = None,
+                         allow_unconnected: list[str] | None = None, roles: dict | None = None,
+                         designer_version: str | None = None, spec_dir: str | None = None,
+                         discard_changes: bool = False) -> dict:
+    """Build a design (when spec is given) and prove it works, in one call; use this instead of chaining
+    build_design, read_design, check_design, audit_design, designer_check and run_scenario. Stages:
+    wires really connected and path rules (`paths`, as in check_design); audit (feedback, echo loops, AEC
+    reference, gain structure, in every saved snapshot; `roles` as in audit_design); every UCI control and
+    every block and control a Text Controller's Lua uses exists, with Script Access for scripts. With
+    in_designer: Designer's Check Design, then emulation of a test copy where every stored value must come
+    up as stored, every saved snapshot must recall what it holds (auto_scenarios) and `steps` (as in
+    run_scenario) must pass. Returns verdict "ok" or "to fix", findings sorted blocking > warning > info,
+    and what to do next. Writes `path` only when building (overwrite as in build_design)."""
+    from qsys_mcp import delivery
+    return await delivery.deliver(designer, emulator, path, spec, overwrite, designer_version, spec_dir, paths,
+                                  allow_unconnected, roles, steps, auto_scenarios, in_designer, discard_changes)
 
 
 # ---- Running designs in Designer ----------------------------------------------------------
