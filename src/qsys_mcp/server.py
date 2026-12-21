@@ -226,6 +226,37 @@ def make_room_logic(config: dict, name: str = "ROOM_CONTROL", path: str | None =
     return out
 
 
+@tool(WRITES_FILE)
+def make_room_panel(config: dict, component: str = "ROOM_CONTROL", theme: str = "sombre", format: str = "1280x800",
+                    name: str | None = None, logo: str | None = None, path: str | None = None,
+                    out_path: str | None = None) -> dict:
+    """The users' touch panel for a room logic (the config of make_room_logic, whose Text Controller is
+    `component`): title bar with the room and its mode, big mode buttons, sources, the mic mute, volumes
+    with fader, + / - and mute, and an Audio page when volumes don't fit. It binds only to the logic's
+    controls. theme: sombre, clair or marine. format: 1280x800 (TSC-70 / TSC-101 class), 1920x1200,
+    1920x1080, 1280x720, 1024x600, 800x480, 800x1280 (portrait) or WIDTHxHEIGHT. Returns the UCI spec (for
+    spec.ucis) and its lint. With path: added to that design (replacing a UCI of that name), written to
+    out_path or in place (only when the user asked for that file to change)."""
+    from qsys_mcp import panel
+    uci = panel.build(config, component, name, theme, format, logo=logo)
+    out = {"uci": uci, "lint": panel.lint(uci)}
+    if path:
+        design = designs.read(path)
+        ops = ([{"op": "remove_uci", "name": uci["name"]}] if any(u["name"] == uci["name"] for u in design.get("ucis", [])) else [])
+        out["edit"] = designs.edit(path, ops + [{"op": "add_uci", "uci": uci}], out_path)
+    return out
+
+
+@tool(READ_ONLY)
+def lint_uci(path: str, uci: str | None = None) -> dict:
+    """Check a design's UCIs for what makes a panel hard to use: controls overlapping, elements off the
+    screen, buttons too small for a finger, text or labels with too little contrast."""
+    from qsys_mcp import panel
+    design = designs.read(path)
+    ucis = [u for u in design.get("ucis", []) if not uci or u["name"] == uci]
+    return {"ucis": [u["name"] for u in ucis], "findings": [f for u in ucis for f in panel.lint(u)]}
+
+
 @tool(READ_ONLY)
 def list_templates() -> list[dict]:
     """The ready-made spec fragments that come with the server (conference room with a USB PC and a Dante
@@ -561,6 +592,14 @@ def preview_design(path: str, view: str = "schematic", name: str | None = None, 
         with open(save_to, "wb") as fh:
             fh.write(data)
     return Image(data=data, format="png")
+
+
+@tool(READ_ONLY, image=True, group="design")
+def preview_panel(uci: dict, page: str | None = None) -> Image:
+    """Picture of a UCI written as in a spec (make_room_panel's `uci`, or one of spec.ucis), before it is
+    built: look at it, fix what looks wrong, then build. Same drawing as preview_design."""
+    from qsys_mcp import preview
+    return Image(data=preview.uci({"ucis": [uci]}, None, page), format="png")
 
 
 @tool(APP_SAFE)

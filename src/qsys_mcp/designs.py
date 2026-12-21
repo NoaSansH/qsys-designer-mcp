@@ -33,9 +33,11 @@ SCRIPT_OPEN = {"None": "Script", "External": "All"}
 
 def expand_room_logic(spec: dict) -> list[str]:
     """A component {"name", "room_logic": {...}} becomes the room's Text Controller (see roomlogic), and the
-    blocks its logic drives get the Script Access scripts need (None -> Script, External -> All)."""
-    from qsys_mcp import roomlogic
+    blocks its logic drives get the Script Access scripts need (None -> Script, External -> All). A UCI
+    {"name", "room_panel": {"logic": <that component>, "theme", "format", "logo"}} becomes its touch panel."""
+    from qsys_mcp import panel, roomlogic
     problems = []
+    logics = {}
     comps = spec.get("components", [])
     by_name = {c.get("name"): c for c in comps}
     for b in spec.get("snapshot_banks", []):      # a Snapshot Controller is opened like a block
@@ -46,6 +48,7 @@ def expand_room_logic(spec: dict) -> list[str]:
         cfg = c.get("room_logic")
         if cfg is None:
             continue
+        logics[c.get("name") or "ROOM_CONTROL"] = cfg
         try:
             tc = roomlogic.component(cfg, c.get("name") or "ROOM_CONTROL")
         except ValueError as e:
@@ -61,6 +64,21 @@ def expand_room_logic(spec: dict) -> list[str]:
             else:
                 access = target.get("script_access", "None")
                 target["script_access"] = SCRIPT_OPEN.get(access, access)
+    ucis = spec.get("ucis", [])
+    for i, u in enumerate(ucis):
+        want = u.get("room_panel")
+        if want is None:
+            continue
+        logic = want.get("logic") or (next(iter(logics)) if len(logics) == 1 else None)
+        if logic not in logics:
+            problems.append(f"UCI {u.get('name')}: room_panel.logic must name a room_logic component"
+                            f" ({', '.join(logics) or 'none in the spec'})")
+            continue
+        try:
+            ucis[i] = panel.build(logics[logic], logic, u.get("name"), want.get("theme", "sombre"),
+                                  want.get("format", "1280x800"), logo=want.get("logo"))
+        except ValueError as e:
+            problems.append(f"UCI {u.get('name')}: {e}")
     return problems
 
 

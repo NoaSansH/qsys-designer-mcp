@@ -237,6 +237,19 @@ A room's control logic is one Text Controller that `make_room_logic` generates, 
 - Controls made: `Mode` and `Status` (text), `Mode_<name>`, `Volume_<name>`, `VolumeUp_<name>`, `VolumeDown_<name>`, `Mute_<name>`, `MicMute`, `Source` and `Source_<n>`: put them on a UCI.
 - The blocks it drives get Script Access for scripts (None becomes Script, External becomes All). The Lua has five commented sections; only section 1, `REGLAGES`, depends on the room.
 
+## Room panel
+
+The users' touch panel for a room logic: `make_room_panel` returns it as a UCI spec, or a spec asks for it in `ucis` with `room_panel` instead of `pages`:
+
+```json
+{"name": "Salle Léman", "room_panel": {"logic": "ROOM_CONTROL", "theme": "sombre", "format": "1280x800", "logo": "logo.png"}}
+```
+
+- `logic`: the `room_logic` component it drives (optional when the spec has only one). It binds only to that logic's controls, so the panel and the script can't disagree.
+- `theme`: `sombre` (dark), `clair` (light) or `marine`. `format`: `1280x800` (TSC-70 / TSC-101 class), `1920x1200`, `1920x1080`, `1280x720`, `1024x600`, `800x480`, `800x1280` (portrait) or `WIDTHxHEIGHT`. Sizes follow the short side of the screen.
+- Home: room name and current mode, big mode buttons (the idle mode in red), sources, the mic mute, up to two volumes (+, fader, −, mute) and the status line. Other volumes go on an Audio page (all of them in portrait), with a link between pages.
+- `lint_uci` (and `deliver_design`) check any UCI for controls overlapping, elements off the screen, buttons too small for a finger, labels that don't fit, and text or labels with too little contrast (WCAG). `preview_panel` draws a UCI spec before it is built.
+
 ## Exporting a design
 
 `export_design` writes any saved design back as a spec (`spec`) with its snapshot contents (`snapshots`). `build_design` on the spec gives the same design: blocks and their positions, the properties that differ from each class's defaults, stored values with their positions, wires and signal names, links by name (`signals`), notes and zones, snapshot banks and controllers, named controls, UCIs element by element. `record_snapshots` with `snapshots` then puts the snapshot contents back. Plugin blocks keep their plugin's code (`plugin_source`), so the plugin needn't be installed; Text Controllers keep their configuration as it is (`text_controller.config`) and their Lua. Core and device blocks come back as `inventory` placeables, devices with their model and settings (`set`, `usb_bridge`), and the File > Design Properties that were changed.

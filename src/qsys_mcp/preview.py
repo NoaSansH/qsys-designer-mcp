@@ -28,7 +28,15 @@ def _font(size: float, bold: bool = False):
             return ImageFont.truetype(os.path.join(FONTS, name), max(6, round(size)))
         except OSError:
             continue
-    return ImageFont.load_default()
+    for name in (("DejaVuSans-Bold.ttf",) if bold else ()) + ("DejaVuSans.ttf",):     # other systems
+        try:
+            return ImageFont.truetype(name, max(6, round(size)))
+        except OSError:
+            continue
+    try:
+        return ImageFont.load_default(max(6, round(size)))
+    except TypeError:                     # Pillow before 10.1
+        return ImageFont.load_default()
 
 
 def _rgba(color: str | None, default=(0, 0, 0, 0)) -> tuple:
@@ -202,6 +210,21 @@ CONTROL_DRAW = {"button": "button", "toggle": "button", "trigger": "button", "mo
                 "fader": "fader", "meter": "meter", "knob": "knob", "led": "led", "indicator": "led"}
 
 
+SPEC_TYPES = {"control": "ControlStyle", "text": "TextBlock", "group_box": "GroupBox", "header": "Header",
+              "page_link": "Region", "image": "GraphicImage"}
+
+
+def _from_spec(e: dict) -> dict:
+    """A UCI element written as in a spec, drawn like a read-back one."""
+    t = e.get("type", "control")
+    if t not in SPEC_TYPES:
+        return e
+    out = {**e, "type": SPEC_TYPES[t]}
+    if "text" in e and "label" not in e:
+        out["label"] = e["text"]
+    return out
+
+
 def uci(design: dict, name: str | None = None, page: str | None = None) -> bytes:
     """PNG of one UCI page (default: the first UCI, its first page)."""
     ucis = design.get("ucis", [])
@@ -217,9 +240,11 @@ def uci(design: dict, name: str | None = None, page: str | None = None) -> bytes
     for e in pg["elements"]:
         W, H = max(W, int(e["x"] + e["w"])), max(H, int(e["y"] + e["h"]))
     s = min(1.5, MAX_SIDE / max(W, H))
-    img = Image.new("RGBA", (round(W * s), round(H * s)), (44, 48, 54, 255))
+    img = Image.new("RGBA", (round(W * s), round(H * s)), _rgba(pg.get("color"), (44, 48, 54, 255))[:3] + (255,))
     d = ImageDraw.Draw(img)
-    for e in sorted(pg["elements"], key=lambda e: e.get("z", 0)):
+    elements = [_from_spec(e) for e in pg["elements"]]
+    boxes = [e for e in elements if e.get("type") == "GroupBox"]          # Designer draws frames first
+    for e in boxes + sorted([e for e in elements if e not in boxes], key=lambda e: e.get("z", 0)):
         x0, y0, x1, y1 = e["x"] * s, e["y"] * s, (e["x"] + e["w"]) * s, (e["y"] + e["h"]) * s
         label = e.get("label") or ""
         t = e.get("type", "")
@@ -238,7 +263,7 @@ def uci(design: dict, name: str | None = None, page: str | None = None) -> bytes
                 _text(d, (x0, y0, x1, y1), "SVG" if e.get("format") == "svg" else "image", _font(10 * s), (180, 180, 180))
         elif t == "Region":
             d.rectangle((x0, y0, x1, y1), outline=(120, 170, 255), width=max(1, round(2 * s)))
-            _text(d, (x0, y0, x1, y1), f"{label} → {e.get('page', '?')}", _font((e.get("font_size") or 12) * s), (200, 220, 255))
+            _text(d, (x0, y0, x1, y1), label if label == e.get('page') else f"{label} → {e.get('page', '?')}", _font((e.get("font_size") or 12) * s), (200, 220, 255))
         elif t == "GroupBox":
             fill = _rgba(e.get("fill"), (255, 255, 255, 12))
             d.rounded_rectangle((x0, y0, x1, y1), radius=(e.get("corner_radius") or 6) * s,
@@ -251,21 +276,26 @@ def uci(design: dict, name: str | None = None, page: str | None = None) -> bytes
             style = (e.get("style") or "").lower()
             kind = next((v for k, v in CONTROL_DRAW.items() if k in style), "box")
             if kind == "button":
-                d.rounded_rectangle((x0, y0, x1, y1), radius=6 * s, fill=(70, 90, 120), outline=(160, 180, 210))
-                _text(d, (x0, y0, x1, y1), label or e.get("control", ""), _font(11 * s, True), (240, 240, 240))
+                fill = _rgba(e.get("off_color") or e.get("color"), (70, 90, 120, 255))[:3]
+                d.rounded_rectangle((x0, y0, x1, y1), radius=(e.get("corner_radius") or 6) * s, fill=fill,
+                                    outline=_rgba(e.get("color"), (160, 180, 210, 255))[:3], width=max(1, round(2 * s)))
+                _text(d, (x0, y0, x1, y1), label or e.get("control", ""), _font((e.get("font_size") or 11) * s, True),
+                      _rgba(e.get("text_color"), (240, 240, 240, 255))[:3])
             elif kind in ("fader", "meter"):
                 d.rectangle((x0, y0, x1, y1), fill=(30, 30, 30), outline=(120, 120, 120))
                 if kind == "meter":
                     d.rectangle((x0 + 2, y0 + (y1 - y0) * 0.4, x1 - 2, y1 - 2), fill=(60, 170, 80))
                 else:
-                    cy = (y0 + y1) / 2
-                    d.rectangle((x0 + 2, cy - 4 * s, x1 - 2, cy + 4 * s), fill=(200, 200, 200))
+                    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+                    d.rectangle((cx - 3 * s, y0 + 6 * s, cx + 3 * s, y1 - 6 * s), fill=(90, 90, 90))
+                    d.rectangle((x0 + 2, cy - 6 * s, x1 - 2, cy + 6 * s), fill=_rgba(e.get("color"), (200, 200, 200, 255))[:3])
             elif kind in ("knob", "led"):
                 r = min(x1 - x0, y1 - y0) / 2
                 cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
                 d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(200, 60, 50) if kind == "led" else (90, 90, 90), outline=(200, 200, 200))
             else:
-                d.rectangle((x0, y0, x1, y1), fill=(25, 25, 25), outline=(130, 130, 130))
-                _text(d, (x0, y0, x1, y1), label or f"{e.get('component', '')}.{e.get('control', '')}", _font(10 * s), (220, 220, 220))
+                d.rectangle((x0, y0, x1, y1), fill=_rgba(e.get("color"), (25, 25, 25, 255))[:3], outline=(130, 130, 130))
+                _text(d, (x0, y0, x1, y1), label or f"{e.get('component', '')}.{e.get('control', '')}",
+                      _font((e.get("font_size") or 10) * s), _rgba(e.get("text_color"), (220, 220, 220, 255))[:3])
     _navigation(d, u, pg["name"], s, W, H)
     return _png(img)

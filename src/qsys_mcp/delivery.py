@@ -158,6 +158,10 @@ def static_stages(path: str, paths: list[dict] | None = None, allow_unconnected:
     ui, sc = uci_bindings(design, controls), script_bindings(design, controls)
     stages["bindings"] = {"uci_problems": len(ui), "script_problems": len(sc)}
     findings += ui + sc
+    from qsys_mcp import panel
+    looks = [f for u in design.get("ucis", []) for f in panel.lint(u)]
+    stages["uci_lint"] = {"warnings": len(looks)}
+    findings += [finding("warning", "uci_lint", f"{f['where']}: {f['what']}") for f in looks]
     return design, snaps, findings, stages
 
 
