@@ -110,3 +110,14 @@ def test_edit_validates_ops(tmp_path):
     text = str(e.value)
     assert "ops[0]: op must be one of" in text and "ops[1]: the new component needs a valid name" in text
     assert "ops[2]: Lua syntax error" in text
+
+
+def test_edit_validates_remove_ops(tmp_path):
+    import pytest
+    from qsys_mcp import designs
+    f = tmp_path / "x.qsys"
+    f.write_bytes(b"")
+    with pytest.raises(designs.SpecError) as e:
+        designs.edit(str(f), [{"op": "remove_inventory"}, {"op": "remove_snapshot_bank", "name": ""}])
+    text = str(e.value)
+    assert "ops[0]: remove_inventory needs `item`" in text and "ops[1]: remove_snapshot_bank needs `name`" in text

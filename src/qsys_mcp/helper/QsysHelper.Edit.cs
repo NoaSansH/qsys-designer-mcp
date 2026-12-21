@@ -167,6 +167,35 @@ static partial class QsysHelper
     {
         switch ((string)op["op"])
         {
+            case "remove_inventory":
+            {
+                var name = (string)op["item"];
+                var items = (IList)Q.Get(ctx.Doc, "Inventory");
+                var hits = items.Cast<object>().Where(x => Convert.ToString(Q.TryGet(x, "Name")) == name).ToList();
+                if (hits.Count != 1 || hits[0] == ctx.Core) throw new Exception("remove_inventory requires exactly one non-Core item: " + name);
+                foreach (var pi in Q.L(Q.Get(hits[0], "PlaceableItems")))
+                {
+                    var pc = Q.TryF(pi, "_PlaceableComponent");
+                    if (pc != null && ctx.Comps.Values.Contains(pc)) throw new Exception("remove inventory schematic components first: " + name);
+                }
+                items.Remove(hits[0]);
+                ctx.Inventory.Remove(name);
+                return name;
+            }
+            case "remove_snapshot_bank":
+            {
+                var name = (string)op["name"];
+                var banks = (IList)Q.Get(ctx.Doc, "Snapshots");
+                var hits = banks.Cast<object>().Where(x => x.GetType().Name == "Bank" && Convert.ToString(Q.Get(x, "Name")) == name).ToList();
+                if (hits.Count != 1) throw new Exception("remove_snapshot_bank requires exactly one local bank: " + name);
+                var placed = Q.TryGet(hits[0], "Component");
+                if (placed != null && ctx.Comps.Values.Contains(placed)) throw new Exception("remove the snapshot controller first");
+                var file = Convert.ToString(Q.Get(hits[0], "FileName"));
+                var files = (IList)Q.Get(ctx.Doc, "CoreFiles");
+                foreach (var f in files.Cast<object>().Where(x => Convert.ToString(Q.F(x, "FileName")).StartsWith("controlset." + file + ".snapshot.", StringComparison.Ordinal)).ToList()) files.Remove(f);
+                banks.Remove(hits[0]);
+                return name;
+            }
             case "set_value":
                 return StoreValue(Comp(ctx, op), (string)op["control"], op["position"] != null ? op : op["value"], cache);
             case "set_values":

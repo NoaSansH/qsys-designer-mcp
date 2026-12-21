@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 
 from qsys_mcp.qrc.client import QrcClient, QrcError
 
@@ -58,7 +59,7 @@ async def _controls(qrc: QrcClient, component: str) -> dict | None:
 
 async def compare(qrc: QrcClient, design: dict, components: list[str] | None = None) -> dict:
     status = await qrc.status()
-    stem = os.path.splitext(os.path.basename(design["path"]))[0]
+    stem = os.path.splitext(re.split(r"[\\/]", design["path"])[-1])[0]   # a Windows path, wherever this runs
     differences, hidden, checked = [], [], 0
     for c in design["components"]:
         if components and c["name"] not in components:

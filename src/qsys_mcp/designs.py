@@ -291,7 +291,7 @@ EDIT_OPS = {"set_value", "set_values", "set_property", "move", "set_label", "set
             "add_inventory", "set_usb_bridge", "set_design_properties", "add_component", "remove_component", "add_wire",
             "remove_wire", "add_signal", "rename_signal", "remove_signal", "add_graphic", "set_graphic", "remove_graphic",
             "add_snapshot_bank", "add_uci", "remove_uci", "set_uci_element", "rename_inventory", "add_named_control", "remove_named_control",
-            "set_global_snapshot_count"}
+            "set_global_snapshot_count", "remove_inventory", "remove_snapshot_bank"}
 
 
 def edit(path: str, ops: list[dict], out_path: str | None = None, base_dir: str | None = None) -> dict:
@@ -313,6 +313,10 @@ def edit(path: str, ops: list[dict], out_path: str | None = None, base_dir: str 
             name = (op.get("component") or {}).get("name")
             if not name or not NAME_RE.match(name):
                 problems.append(f"ops[{i}]: the new component needs a valid name, not {name!r}")
+        elif kind == "remove_inventory" and not op.get("item"):
+            problems.append(f"ops[{i}]: remove_inventory needs `item`, the device's name in the inventory")
+        elif kind == "remove_snapshot_bank" and not op.get("name"):
+            problems.append(f"ops[{i}]: remove_snapshot_bank needs `name`, the bank's name")
         elif kind == "add_uci" and isinstance(op.get("uci"), dict):
             problems += _uci_media(op["uci"], base_dir)
         elif kind == "set_lua" and "lua" in op:
