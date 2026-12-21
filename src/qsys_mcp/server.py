@@ -32,6 +32,9 @@ mcp = MCPServer(
         "emulate_design and the qrc_* tools (qrc_get, qrc_set, qrc_mixer, qrc_snapshot, qrc_watch) explore a "
         "running design by hand. calibrate_values measures stored values on the engine. Never overwrite an existing design unless the user asked for that. "
         "Emulation has no audio: report signal paths as statically verified, not as heard. "
+        "Never tell the user a signal path is checked or verified (an AEC reference above all) without quoting the "
+        "traced path the tools returned (deliver_design / audit_design: aec_reference_trace); a picture or a label "
+        "proves nothing. "
         "Read qsys://lua-api before writing Lua and qsys://design-guide before reviewing a design."
     ),
 )

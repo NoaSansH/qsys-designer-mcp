@@ -8,8 +8,8 @@ BRIEFS = [
     {"type": "meeting", "name": "Salle Léman"},
     {"type": "meeting", "mics": "dante", "teams": False, "panel": {"theme": "clair", "format": "1024x600"}},
     {"type": "divisible", "rooms": ["Rhône", "Saône"]},
-    {"type": "auditorium", "name": "Amphi", "zones": [{"name": "Salle", "speakers": [1, 2]},
-                                                       {"name": "Retour", "speakers": [3, 4]}]},
+    {"type": "auditorium", "name": "Amphi", "sources": [{"label": "PC", "inputs": [1, 2]}], "mics": [3, 4], "zones": [{"name": "Salle", "speakers": [5, 6]},
+                                                       {"name": "Retour", "speakers": [7, 8]}]},
     {"type": "auditorium", "lang": "en", "sources": [{"label": "PC", "inputs": [1]}], "mics": [],
      "panel": {"theme": "marine", "format": "800x1280"}},
 ]
@@ -59,7 +59,8 @@ def test_divisible_modes_drive_the_routing():
 def test_auditorium_wires_sources_mics_and_zones():
     _, prepared, _ = _prepared({"type": "auditorium", "mics": [7], "zones": [{"name": "Salle", "speakers": [5, 6]}]})
     wires = {(w[0], w[1]) if isinstance(w, list) else (w["from"], w["to"]) for w in prepared["wires"]}
-    assert ("FLEX_IN.out.7", "MIC_VOL.in.1") in wires and ("Z1_LIM.out.2", "SPK.in.6") in wires
+    assert ("FLEX_IN.out.7", "AMX.in.1") in wires and ("Z1_LIM.out.2", "SPK.in.6") in wires
+    assert ("AMX.out.Mix Output", "MIC_VOL.in.1") in wires
     mix = next(c for c in prepared["components"] if c["name"] == "MIX")
     assert mix["properties"]["n_inputs"] == 3 and mix["values"]["input_3_output_1_gain"] == -6
 
@@ -71,3 +72,38 @@ def test_brief_adapts_and_rejects():
     assert any(c["name"] == "X" for c in out["spec"]["components"])
     with pytest.raises(ValueError):
         roombrief.build({"type": "boat"})
+
+
+def test_flex_channels_are_never_used_both_ways():
+    with pytest.raises(ValueError, match="input and as output"):
+        roombrief.build({"type": "divisible", "inputs": [1, 2], "speakers": [2, 3]})
+    with pytest.raises(ValueError, match="8"):
+        roombrief.build({"type": "auditorium", "mics": [5, 6], "zones": [{"name": "A", "speakers": [7, 8]},
+                                                                         {"name": "B", "speakers": [9, 10]}]})
+
+
+def test_auditorium_mics_only_in_the_main_zone_and_closed_for_a_film():
+    out, prepared, _ = _prepared({"type": "auditorium", "sources": [{"label": "PC", "inputs": [1, 2]}, {"label": "BR", "inputs": [3]}],
+                                  "mics": [4], "zones": [{"name": "Salle", "speakers": [5, 6]}, {"name": "Retour", "speakers": [7, 8]}]})
+    mix = next(c for c in prepared["components"] if c["name"] == "MIX")["values"]
+    assert mix["input_3_output_1_mute"] is False and mix["input_3_output_3_mute"] is True
+    logic = next(c for c in out["spec"]["components"] if "room_logic" in c)["room_logic"]
+    film = next(m for m in logic["modes"] if m["name"] == "Film")
+    assert {"block": "MIC_VOL", "control": "mute", "value": True} in film["set"]
+    assert out["spec"]["roles"] == {"reinforced_mics": ["FLEX_IN.out.4"]}
+    states, idle = roomlogic.mode_states(logic)
+    assert idle == ["mode Off"] and states["mode Off"]["MIC_VOL.mute"] is True and states["mode Film"]["MIC_VOL.mute"] is True
+
+
+def test_divisible_combined_never_sums_two_programs():
+    logic = next(c for c in roombrief.build({"type": "divisible"})["spec"]["components"] if "room_logic" in c)["room_logic"]
+    combined = {(x["control"]): x["value"] for x in next(m for m in logic["modes"] if m["name"] == "Combined")["set"]}
+    assert combined["input_1_output_2_mute"] is False and combined["input_2_output_2_mute"] is True
+    assert combined["input_2_output_1_mute"] is True
+
+
+def test_dante_meeting_names_its_reference_and_a_call_wakes_the_room():
+    out = roombrief.build({"type": "meeting", "mics": "dante"})
+    assert out["spec"]["roles"] == {"aec_reference": "REF.in.1"}
+    logic = next(c for c in out["spec"]["components"] if "room_logic" in c)["room_logic"]
+    assert logic["mic_mute"]["wake_mode"] == "Meeting"

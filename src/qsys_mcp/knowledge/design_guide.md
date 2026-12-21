@@ -12,7 +12,8 @@
 - Put a limiter or soft-clip before amplifier outputs, and set amp gain so a full-scale digital signal doesn't clip the amp.
 
 ## Conferencing / AEC
-- Each mic channel gets its own AEC processor. The AEC **reference** is the far-end signal sent to the room's loudspeakers, taken as close to the speaker output as possible but **before** any non-linear processing.
+- Each mic channel gets its own AEC processor, fed straight from the mic (an HPF is fine; no mixer, automixer, gate, AGC or compressor before it).
+- The AEC **reference** is exactly what goes to the amplifier: tapped at the very end of the speaker chain, **after** the mix, the room volume, the EQ and the limiter, on the same pins that feed the speaker outputs. Nothing may change the signal between the tap and the amp (no gain, EQ, limiter or delay after the tap). Several speaker channels are summed to mono for the reference (−6 dB each). Local mics never reach the reference, and nothing the users control (privacy mute, a mode, a snapshot) may cut it while the speakers play.
 - Order: Mic → AEC → (NC/NLP inside AEC) → automixer (gating/gain-sharing) → to far end (USB/softphone/VoIP).
 - Don't send the far-end audio back to itself (mix-minus): the far-end receive must not feed the far-end transmit.
 - Use Acoustic FBC only in voice-lift or reinforcement scenarios, not for conferencing to the far end.

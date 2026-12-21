@@ -87,3 +87,19 @@ def test_teams_mute_follows_the_room_and_back():
              {"expect": {"component": "USB_HID", "control": "spk_phone_mute", "value": False}}]
     r = luatest.run(c["text_controller"]["lua"], c["text_controller"]["controls"], steps)
     assert r["ok"], r
+
+
+def test_a_call_wakes_the_room_and_teams_mute_is_not_pressed_forever():
+    cfg = {**CFG, "mic_mute": {**CFG["mic_mute"], "wake_mode": "Meeting"}}
+    c = roomlogic.component(cfg)
+    steps = [{"expect": {"control": "Mode_Off", "value": True}},
+             {"set": {"component": "USB_HID", "control": "spk_led_off_hook", "value": True}},   # call from the console
+             {"expect": {"control": "Mode_Meeting", "value": True}},
+             {"expect": {"component": "MIC_MUTE", "control": "mute", "value": False}},
+             {"set": {"control": "MicMute", "value": 1}},              # muted in the room; Teams never follows
+             {"advance": 1.6}, {"advance": 1.6}, {"advance": 1.6}, {"advance": 1.6},
+             {"expect": {"component": "USB_HID", "control": "spk_phone_mute", "value": False}}]
+    r = luatest.run(c["text_controller"]["lua"], c["text_controller"]["controls"], steps)
+    assert r["ok"], r
+    lua = c["text_controller"]["lua"]
+    assert "hidTries >= 2" in lua

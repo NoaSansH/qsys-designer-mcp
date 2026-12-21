@@ -91,6 +91,8 @@ def validate(cfg: dict) -> list[str]:
     mm = cfg.get("mic_mute")
     if mm is not None and not (mm.get("blocks") or []):
         problems.append("mic_mute: give the blocks whose mute is the room's mic mute")
+    if mm and mm.get("wake_mode") and mm["wake_mode"] not in names:
+        problems.append(f"mic_mute.wake_mode: {mm['wake_mode']!r} is not one of the modes {names}")
     src = cfg.get("sources")
     if src is not None and (not src.get("block") or not src.get("choices")):
         problems.append("sources: give block, control and choices")
@@ -147,6 +149,8 @@ def settings(cfg: dict) -> dict:
         out["mic_mute"] = {"blocks": list(mm["blocks"]), "control": mm.get("control", "mute")}
         if mm.get("hid"):
             out["mic_mute"]["hid"] = mm["hid"]
+            if mm.get("wake_mode"):
+                out["mic_mute"]["wake_mode"] = mm["wake_mode"]
     if cfg.get("sources"):
         s = cfg["sources"]
         out["sources"] = {"block": s["block"], "control": s.get("control", "select"),
@@ -202,6 +206,7 @@ local function idle() return REGLAGES.idle_mode ~= nil and current == REGLAGES.i
 local refresh                                  -- defined in section 4
 
 local hidPending = false
+local hidTries = 0                             -- presses sent without the app following (stops at 2)
 local function micMuted()
   local mm = REGLAGES.mic_mute
   return mm ~= nil and block(mm.blocks[1])[mm.control].Boolean
@@ -213,7 +218,9 @@ local function syncHostMute()
   if not mm or not mm.hid or hidPending then return end
   local hid = block(mm.hid)
   if not hid["spk_led_off_hook"].Boolean then return end
-  if hid["spk_led_mute"].Boolean == micMuted() then return end
+  if hid["spk_led_mute"].Boolean == micMuted() then hidTries = 0; return end
+  if hidTries >= 2 then return end            -- the app doesn't follow: never toggle its mute again and again
+  hidTries = hidTries + 1
   hidPending = true
   hid["spk_phone_mute"].Boolean = true
   Timer.CallAfter(function() hid["spk_phone_mute"].Boolean = false end, 0.2)
@@ -323,6 +330,7 @@ if REGLAGES.mic_mute then
   if mm.hid then
     local hid = block(mm.hid)
     hid["spk_led_mute"].EventHandler = function(c)         -- muted or unmuted in Teams/Zoom
+      hidTries = 0
       if hid["spk_led_off_hook"].Boolean and not hidPending then
         if idle() then syncHostMute() else
           for _, b in ipairs(mm.blocks) do block(b)[mm.control].Boolean = c.Boolean end
@@ -330,7 +338,11 @@ if REGLAGES.mic_mute then
       end
       refresh()
     end
-    hid["spk_led_off_hook"].EventHandler = function() syncHostMute(); refresh() end
+    hid["spk_led_off_hook"].EventHandler = function(c)     -- a call starts or ends
+      hidTries = 0
+      if c.Boolean and idle() and mm.wake_mode then setMode(mm.wake_mode) end   -- a call wakes the room up
+      syncHostMute(); refresh()
+    end
   end
 end
 
@@ -422,3 +434,24 @@ def self_test(cfg: dict) -> list[dict]:
             steps.append({"set": {"control": f"Source_{i}", "value": 1}, "label": f"source {c['label']}"})
             steps.append({"expect": {"control": "Source", "string": c["label"]}})
     return steps
+
+
+def mode_states(cfg: dict) -> tuple[dict, list[str]]:
+    """What each mode leaves the DSP in, as {"BLOCK.control": value} (for the audit), and the idle modes."""
+    st = settings(cfg)
+    out, idle = {}, []
+    mm = st.get("mic_mute")
+    for m in st["modes"]:
+        is_idle = m["name"] == st.get("idle_mode")
+        state = {f"{x['block']}.{x['control']}": x["value"] for x in m.get("set", [])}
+        if m.get("volumes_muted") is not None or is_idle:
+            for v in st["volumes"]:
+                state[f"{v['block']}.{v['mute']}"] = bool(m.get("volumes_muted") or is_idle)
+        if mm and (m.get("mic_mute") is not None or is_idle):
+            for b in mm["blocks"]:
+                state[f"{b}.{mm['control']}"] = bool(m.get("mic_mute") or is_idle)
+        key = f"mode {m['name']}"
+        out[key] = state
+        if is_idle:
+            idle.append(key)
+    return out, idle

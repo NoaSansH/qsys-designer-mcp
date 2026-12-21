@@ -66,9 +66,9 @@
    },
    "values": {
     "gain": 0,
-    "mute": false
+    "mute": true
    },
-   "note": "Page level and mute."
+   "note": "Page level and mute.\nMuted until a page (PTT or\nthe panel opens it)."
   },
   {
    "name": "DUCK",

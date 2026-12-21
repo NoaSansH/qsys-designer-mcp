@@ -131,7 +131,8 @@ def verdict(findings: list[dict]) -> dict:
 
 
 def static_stages(path: str, paths: list[dict] | None = None, allow_unconnected: list[str] | None = None,
-                  roles: dict | None = None) -> tuple[dict, dict, list[dict], dict]:
+                  roles: dict | None = None, mode_states: dict | None = None,
+                  idle_states: list[str] | None = None) -> tuple[dict, dict, list[dict], dict]:
     """(design, snapshot contents, findings, stage summaries) without Designer's window."""
     from qsys_mcp import audit, snapshotdata
     design = designs.read(path)
@@ -148,8 +149,9 @@ def static_stages(path: str, paths: list[dict] | None = None, allow_unconnected:
     except Exception as e:      # an unreadable snapshot never hides the rest
         snaps = {}
         findings.append(finding("warning", "snapshots", f"snapshot contents not readable: {e}"))
-    au = audit.audit(design, roles, snaps)
-    stages["audit"] = {"errors": au["errors"], "warnings": au["warnings"]}
+    au = audit.audit(design, roles, snaps, mode_states, idle_states)
+    stages["audit"] = {"errors": au["errors"], "warnings": au["warnings"], "states_checked": au["states_checked"],
+                       "mics": au["roles"]["mics"], "aec_reference_trace": au["aec_reference_trace"]}
     for f in au["findings"]:
         sev = {"error": "blocking", "warning": "warning"}.get(f["severity"], "info")
         findings.append(finding(sev, "audit", f["rule"], f["detail"] + (f" [{f['state']}]" if f.get("state") else "")))
@@ -175,7 +177,17 @@ async def deliver(designer, emulator, path: str, spec: dict | None = None, overw
     from qsys_mcp import live, runtime
     path = os.path.abspath(path)
     findings, stages = [], {}
+    modes, idle = {}, []
     if spec is not None:
+        from qsys_mcp import roomlogic
+        roles = {**(spec.get("roles") or {}), **(roles or {})} or None
+        spec = {k: v for k, v in spec.items() if k != "roles"}
+        for c in spec.get("components", []):
+            if "room_logic" in c:
+                m, i = roomlogic.mode_states(c["room_logic"])
+                modes.update(m)
+                idle += i
+
         built = designs.build(spec, path, overwrite, designer_version, spec_dir)
         stages["build"] = {"connections": built.get("connections"), "value_sources": built.get("value_sources")}
         for w in built.get("warnings", []):
@@ -186,7 +198,7 @@ async def deliver(designer, emulator, path: str, spec: dict | None = None, overw
     elif not os.path.isfile(path):
         raise FileNotFoundError(path)
 
-    design, snaps, more, st = static_stages(path, paths, allow_unconnected, roles)
+    design, snaps, more, st = static_stages(path, paths, allow_unconnected, roles, modes, idle)
     findings += more
     stages.update(st)
 
