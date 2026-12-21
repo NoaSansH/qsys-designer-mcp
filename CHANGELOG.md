@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.0 (2026-12-21)
+
+- **QRC session for a Core**: `qrc_connect` opens one session, logged on once, kept open with `NoOp` and reconnected by itself; the last EngineStatus the Core pushes is kept. The emulator keeps a connection per call. Credentials can be given to `qrc_connect` (`user`, `password`) as well as by environment.
+- **QRC tools regrouped and extended**: `qrc_get` (component controls, meters only, or Named Controls) and `qrc_set` (several controls in one call, values or positions, ramps, or a Named Control) replace `qrc_get_controls`, `qrc_set_control`, `qrc_named_controls` and `qrc_set_named_control`. New: `qrc_mixer` (Mixer.Set*: crosspoints, inputs, outputs, with QRC selectors such as `1-4`, `*`, `!2`), `qrc_snapshot` (Snapshot.Load/Save by bank name, no controller needed), `qrc_disconnect`. `qrc_watch` uses a change group on a Core (initial values, then each change with its time). `qrc_status` adds a summary: state, redundancy, emulator, status.
+- **Tool sets**: `QSYS_MCP_TOOLSETS` exposes only some groups (`design`, `designer`, `lua`, `live`, `core`).
+- `edit_design` ops `remove_inventory` (a device, once its blocks are gone) and `remove_snapshot_bank` (a bank and its saved snapshots, once its controller is gone).
+- CI publishes the .NET 8 helper as an artifact (`helper-net8`); `.gitattributes` keeps line endings LF in the repository.
+
 ## 0.7.2 (2026-12-10)
 
 - **Wires built by `build_design` and `edit_design` were drawn but connected nothing** (signal names were fine): Designer connects pins through each pin's own list of wires, which was left empty. They are now connected. `edit_design` also repairs the wires of a design built with an earlier version (`wires_repaired`), and a removed wire no longer stays connected without being drawn.

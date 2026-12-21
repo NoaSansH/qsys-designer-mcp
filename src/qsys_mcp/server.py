@@ -27,7 +27,7 @@ mcp = MCPServer(
         "Unofficial tools for building and testing Q-SYS designs. Workflow: read qsys://spec-format, "
         "use probe_components to learn the classes you need (properties, pins, controls), write a spec, "
         "build_design to a NEW file, read_design + check_design to verify what was saved, then "
-        "emulate_design and the qrc_* tools to test control logic. calibrate_values measures stored "
+        "emulate_design and the qrc_* tools (qrc_get, qrc_set, qrc_mixer, qrc_snapshot, qrc_watch) to test control logic. calibrate_values measures stored "
         "values on the engine. Never overwrite an existing design unless the user asked for that. "
         "Emulation has no audio: report signal paths as statically verified, not as heard. "
         "Read qsys://lua-api before writing Lua and qsys://design-guide before reviewing a design."

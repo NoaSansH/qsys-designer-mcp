@@ -1,6 +1,6 @@
 [project]
 name = "qsys-designer-mcp"
-version = "0.7.2"
+version = "0.8.0"
 description = "Unofficial MCP server that builds, reads, checks and emulates Q-SYS Designer designs"
 readme = "README.md"
 license = "MIT"
@@ -46,3 +46,4 @@ include = ["src", "helper-net8/QsysHelper.csproj", "examples", "tests", "docs", 
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
