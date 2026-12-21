@@ -24,7 +24,8 @@ from qsys_mcp.qrc.client import QrcClient, QrcError
 mcp = MCPServer(
     "qsys-designer",
     instructions=(
-        "Unofficial tools for building and testing Q-SYS designs. Workflow: read qsys://spec-format, "
+        "Unofficial tools for building and testing Q-SYS designs. For a whole room (meeting room, divisible "
+        "room, auditorium, or one close to them), start from room_from_brief. Workflow: read qsys://spec-format, "
         "use probe_components to learn the classes you need (properties, pins, controls), write a spec, "
         "deliver_design to a NEW file (it builds, checks, audits, runs Check Design, emulates and tests, and "
         "says what blocks); fix every blocking finding and deliver again until the verdict is ok. "
@@ -185,6 +186,20 @@ def edit_design(path: str, ops: list[dict], out_path: str | None = None, spec_di
     All ops: see qsys://spec-format, "Editing a design". Writes `path` in place unless out_path (a new
     file) is given; edit in place only when the user asked for that file to change."""
     return designs.edit(path, ops, out_path, spec_dir)
+
+
+@tool(READ_ONLY)
+def room_from_brief(brief: dict) -> dict:
+    """A whole room from a short brief: the audio (verified templates), its control logic and its touch panel,
+    as a spec ready for deliver_design. {"type": "meeting" | "divisible" | "auditorium", "name": ...} is
+    enough; every other key adapts the room: meeting (mics "core" or "dante", mic_inputs, speakers, teams),
+    divisible (rooms, inputs, speakers), auditorium (sources [{label, inputs}], mics, zones [{name,
+    speakers}]), and for all: lang, core, panel ({theme, format, logo} or false), logic (keys over the room
+    logic: modes, volumes...), extra (spec fragment added as is: anything the room has beyond the type).
+    Details: qsys://spec-format, "Room from a brief". Returns the spec, what it builds, and the next step.
+    Show the summary to the user, adapt the spec to the room, then deliver_design."""
+    from qsys_mcp import roombrief
+    return roombrief.build(brief)
 
 
 @tool(WRITES_FILE)

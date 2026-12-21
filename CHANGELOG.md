@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0 (2026-12-21)
+
+- **`room_from_brief`**: a whole room from a short brief (`{"type": "meeting", "name": "Salle Léman"}`): meeting room (Teams/Zoom, AEC in the Core or a Dante mic), divisible room or auditorium (sources, speech mics, several speaker zones). Audio from the verified templates, the room script and its panel, as a short spec; `logic`, `panel` and `extra` adapt it to any room.
+- **`deliver_design`**: build, then check, audit, bindings, panel lint, Designer's Check Design, emulation, stored values and a scenario per mode, in one call, with a verdict (`ok` / `to fix`) and what to fix.
+- **Standard room script** (`make_room_logic`, or `room_logic` in a spec): modes, volumes, mic mute synced with Teams/Zoom over USB HID, sources, idle mode, in one Text Controller whose Lua has five commented sections; only the settings table is generated. Self-tested in the Lua bench. The blocks it drives get Script Access.
+- **Touch panels** (`make_room_panel`, or `room_panel` in a spec): themes `sombre`, `clair`, `marine`, the usual screen sizes and portrait, bound only to the room script's controls. `lint_uci` checks any UCI (overlaps, off-screen, finger size, labels that don't fit, WCAG contrast); `preview_panel` draws a UCI spec before it is built, with its colours.
+
 ## 0.8.0 (2026-12-21)
 
 - **QRC session for a Core**: `qrc_connect` opens one session, logged on once, kept open with `NoOp` and reconnected by itself; the last EngineStatus the Core pushes is kept. The emulator keeps a connection per call. Credentials can be given to `qrc_connect` (`user`, `password`) as well as by environment.

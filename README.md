@@ -27,6 +27,7 @@ An MCP server that lets Claude, or any other MCP client, build Q-SYS designs. Yo
 - **Edit a saved design** operation by operation (`edit_design`): move, rewire, set a value or a plugin's IP, add or remove blocks, without rebuilding and without losing snapshot contents.
 - **Read any design back,** including ones it didn't build: components, properties, stored values, pins, wires and UCIs, and what each snapshot sets (`read_snapshots`), straight from the file without emulation.
 - **Check signal flow statically** over the real wiring, for example "mic 1 reaches the USB send", "the laptop never reaches the far end", "the echo canceller's reference carries the far end", or "no unconnected pins".
+- **A whole room from a brief** (`room_from_brief`): meeting room (Teams/Zoom), divisible room or auditorium, from `{"type": "meeting", "name": "Salle Léman"}` up: audio from the verified templates, the room script and its panel, as a short spec to adapt and deliver.
 - **Deliver a design proven to work** (`deliver_design`): build, then check, audit, bindings, panel lint, Designer's Check Design, emulation, stored values and a scenario per mode, in one call, with a verdict and what to fix.
 - **A standard room script** (`make_room_logic`, or `room_logic` in a spec): modes, volumes, mic mute with Teams/Zoom sync, sources and an idle mode, in one Text Controller whose Lua has five commented sections; only the settings table changes from room to room, and it is tested in the Lua bench.
 - **Good-looking touch panels** (`make_room_panel`, or `room_panel` in a spec): three themes, the usual touch screen sizes and portrait, bound only to the room script's controls, checked by `lint_uci` (overlaps, off-screen, finger size, text that doesn't fit, contrast) and drawn by `preview_panel`.
@@ -160,7 +161,7 @@ Because it relies on undocumented internals, any Designer update could break it.
 |---|---|
 | Learn | `designer_versions`, `probe_components`, `list_templates` |
 | Build, edit and check | `deliver_design`, `build_design`, `edit_design`, `export_design`, `read_design`, `read_snapshots`, `list_controls`, `check_design`, `check_contract`, `check_simpl`, `audit_design`, `designer_check`, `learn_block_sizes` |
-| Room logic and panels | `make_room_logic`, `make_room_panel`, `lint_uci`, `preview_panel` |
+| Rooms, logic and panels | `room_from_brief`, `make_room_logic`, `make_room_panel`, `lint_uci`, `preview_panel` |
 | Document | `document_design`, `compare_designs`, `make_test_uci`, `make_room_uci`, `preview_design` |
 | Run (`designer`, with calibration, snapshots and scenarios) | `run_scenario`, `designer_status`, `open_design`, `close_design`, `emulate_design`, `stop_emulation`, `list_dialogs`, `dialog_button`, `screenshot` |
 | Stored values and snapshots | `calibrate_values`, `record_snapshots` |

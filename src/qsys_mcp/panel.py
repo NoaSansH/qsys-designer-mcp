@@ -92,10 +92,12 @@ def build(cfg: dict, component: str = "ROOM_CONTROL", name: str | None = None, t
 
     # modes
     n = len(s["modes"])
-    # room left on the screen (a portrait screen has lots) goes to the cards: 55 % modes, 30 % sources, 15 % mic
+    # room left on the screen (a portrait screen has lots) goes to the cards: modes, sources, mic (55/30/15)
     need = round(190 * k) + (round(150 * k) + gap if s.get("sources") else 0) + (round(110 * k) + gap if s.get("mic_mute") else 0)
     extra = max(0, bottom - gap - top - need)
-    mh = round(190 * k + extra * 0.55) if s.get("sources") or s.get("mic_mute") else bottom - top
+    weights = {"modes": 0.55, "sources": 0.3 if s.get("sources") else 0, "mic": 0.15 if s.get("mic_mute") else 0}
+    share = {k: v / sum(weights.values()) for k, v in weights.items()}
+    mh = round(190 * k + extra * share['modes']) if s.get("sources") or s.get("mic_mute") else bottom - top
     card(m, top, left_w, mh, w["modes"])
     inner = left_w - 2 * gap
     bw = (inner - gap * (n - 1)) // n
@@ -108,14 +110,14 @@ def build(cfg: dict, component: str = "ROOM_CONTROL", name: str | None = None, t
     # sources, then the mic mute
     if s.get("sources"):
         ch = s["sources"]["choices"]
-        sh = round(150 * k + extra * 0.3)
+        sh = round(150 * k + extra * share['sources'])
         card(m, y, left_w, sh, w["sources"])
         bw = (inner - gap * (len(ch) - 1)) // len(ch)
         for i, c in enumerate(ch, 1):
             button(f"Source_{i}", m + gap + (i - 1) * (bw + gap), y + round(46 * k), bw, sh - round(62 * k), c["label"], t["ok"], 20)
         y += sh + gap
     if s.get("mic_mute"):
-        button("MicMute", m, y, left_w, max(round(90 * k), min(bottom - gap - y, round(110 * k + extra * 0.15))), w["mic"], t["danger"], 24)
+        button("MicMute", m, y, left_w, max(round(90 * k), min(bottom - gap - y, round(110 * k + extra * share['mic']))), w["mic"], t["danger"], 24)
 
     # volumes on the right
     x = m + left_w + gap

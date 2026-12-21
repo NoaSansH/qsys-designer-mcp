@@ -212,6 +212,19 @@ Blocks can be placed for you, along the signal flow:
 - `note` on a block puts a note under it (also with blocks you placed yourself).
 - Block sizes come from what Designer actually drew for that kind of block, learned by `learn_block_sizes` and by `record_snapshots`; otherwise they're estimated from the label and the pins. Keep labels short: Designer cuts long ones.
 
+## Room from a brief
+
+`room_from_brief` writes a whole room's spec (audio from the verified templates, a `room_logic` component and a `room_panel` UCI) from a short brief. `{"type": "meeting", "name": "Salle Léman"}` is enough; the rest adapts it:
+
+| type | keys (all optional) |
+|---|---|
+| `meeting` | `mics`: `core` (two analog mics on Flex inputs `mic_inputs` [1, 2], AEC in the Core) or `dante` (a ceiling mic with its own AEC); `speakers` [L, R]; `teams` (default true: Teams/Zoom mute synced over USB HID) |
+| `divisible` | `rooms` ["Salle A", "Salle B"], `inputs` (each room's program source), `speakers`; modes Off, Separate, Combined |
+| `auditorium` | `sources` [{"label": "PC", "inputs": [1, 2]}, ...] (1 to 6), `mics` [5, 6] (speech mics to the PA, with their own volume), `zones` [{"name": "Salle", "speakers": [1, 2]}, {"name": "Retour", "speakers": [3, 4]}] |
+| all | `name`, `lang` (fr / en), `core` (merged into spec.core), `panel` ({"theme", "format", "logo"} or false), `logic` (keys over the generated room logic: `modes`, `volumes`, `idle_mode`...), `extra` (a spec fragment added as is: what the room has beyond its type) |
+
+The spec stays short (templates by name, the logic as its settings), so read it, change what the room needs, then `deliver_design` builds and proves it.
+
 ## Room logic
 
 A room's control logic is one Text Controller that `make_room_logic` generates, or that a spec component asks for with `room_logic` instead of `class`:
