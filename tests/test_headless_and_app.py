@@ -62,20 +62,47 @@ def test_title_and_choice_helpers():
     assert not app.Designer.is_license_notice({**notice, "buttons": ["OK", "Cancel"]})
 
 
-def test_close_refuses_on_unsaved_and_closes_nothing(monkeypatch):
+@pytest.fixture
+def launched(monkeypatch, tmp_path):
+    monkeypatch.setattr(app, "LAUNCHED_FILE", str(tmp_path / "launched.json"))
+
+
+def mine(*pids):
+    d = app.Designer()
+    d._launched = set(pids)
+    return d
+
+
+def test_close_refuses_on_unsaved_and_closes_nothing(monkeypatch, launched):
     wins = [FakeWindow("Saved - Q-SYS Designer [9.13.1]", 1), FakeWindow("Edited* - Q-SYS Designer [9.13.1]", 2)]
     monkeypatch.setattr(app, "_designer_windows", lambda: wins)
     with pytest.raises(app.AppError, match="Edited"):
-        app.Designer().close_designs()
+        mine(1, 2).close_designs()
     assert not any(w.closed for w in wins)
 
 
-def test_close_all_when_clean(monkeypatch):
+def test_close_only_what_the_tools_opened(monkeypatch, launched):
+    """Noa lost unsaved work: a tool closed the Designer being worked in. Never again, even with discard."""
+    wins = [FakeWindow("Ours - Q-SYS Designer [9.13.1]", 1), FakeWindow("His work* - Q-SYS Designer [10.5.0]", 2)]
+    monkeypatch.setattr(app, "_designer_windows", lambda: wins)
+    monkeypatch.setattr(app.Designer, "_close_instance", lambda self, w, discard: (w.close(), w.title)[1])
+    d = mine(1)
+    assert d.close_designs(discard_changes=True) == ["Ours - Q-SYS Designer [9.13.1]"]
+    assert not wins[1].closed and d._launched == set()
+
+
+def test_close_all_when_asked(monkeypatch, launched):
     wins = [FakeWindow("A - Q-SYS Designer [9.13.1]", 1), FakeWindow("B - Q-SYS Designer [10.3.0]", 2)]
     monkeypatch.setattr(app, "_designer_windows", lambda: wins)
     monkeypatch.setattr(app.Designer, "_close_instance", lambda self, w, discard: (w.close(), w.title)[1])
-    assert app.Designer().close_designs() == [w.title for w in wins]
+    assert mine().close_designs(include_others=True) == [w.title for w in wins]
     assert all(w.closed for w in wins)
+
+
+def test_launched_pids_survive_a_restart(monkeypatch, launched):
+    monkeypatch.setattr(app, "_designer_windows", lambda: [FakeWindow("A - Q-SYS Designer [9.13.1]", 7)])
+    app.Designer()._remember(7)
+    assert app.Designer()._launched == {7}
 
 
 def test_open_rejects_missing_file(tmp_path):

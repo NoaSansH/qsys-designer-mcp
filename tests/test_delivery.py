@@ -82,3 +82,14 @@ def test_every_room_mode_becomes_a_scenario():
     assert pressed == ["Mode_Meeting", "Mode_Off"]                       # the start mode last
     assert {"component": "MIC_MUTE", "control": "mute", "value": True, "tolerance": 0.05} in [s.get("expect") for s in steps]
     assert delivery.IO_CLASSES.match("io_card_flex_in_core_8flex") and not delivery.IO_CLASSES.match("mixer")
+
+
+
+def test_every_brief_room_logic_binds_to_its_own_controls():
+    """Seen in Designer: rooms with no sources or no mic mute were flagged for Controls.Source / MicMute."""
+    from qsys_mcp import roombrief, roomlogic
+    for kind in ("meeting", "divisible", "auditorium"):
+        for c in roombrief.build({"type": kind})["spec"]["components"]:
+            if "room_logic" in c:
+                _, own = delivery.lua_references(roomlogic.lua(c["room_logic"]))
+                assert own <= {x["name"] for x in roomlogic.controls(c["room_logic"])}, kind

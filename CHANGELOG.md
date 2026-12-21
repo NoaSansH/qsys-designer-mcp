@@ -2,6 +2,7 @@
 
 ## 0.9.0 (2026-12-21)
 
+- **The tools never close a Designer you opened.** `open_design`, `emulate_design`, `deliver_design` and the calibration tools only close the Designer windows they started (remembered across restarts), even when they discard their own test copy's changes; before, they closed every Designer, and an unsaved design could be lost. `close_design(include_others=True)` closes the others when you ask. They stop if your Designer is emulating.
 - **Audio rules reviewed by four independent experts** (AEC, gain and mics, PA and zones, Teams/USB) and made automatic in `audit_design` and `deliver_design`, on the links Designer really compiles (wires and signal names, either way round):
   - the AEC reference is traced from each reference input back to its tap, which must feed the speaker outputs (after volume, EQ and limiter); the trace is returned (`aec_reference_trace`) as the proof; a reference fed from the mix, or not connected, is blocking;
   - mics mixed or automixed before the AEC, a mic reaching the far end without echo cancelling, a far-end speaker channel missing from the reference;

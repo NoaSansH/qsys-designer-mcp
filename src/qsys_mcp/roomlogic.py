@@ -146,14 +146,14 @@ def settings(cfg: dict) -> dict:
                         "step": v.get("step", 2)} for v in cfg.get("volumes", [])]}
     if cfg.get("mic_mute"):
         mm = cfg["mic_mute"]
-        out["mic_mute"] = {"blocks": list(mm["blocks"]), "control": mm.get("control", "mute")}
+        out["mic_mute"] = {"button": "MicMute", "blocks": list(mm["blocks"]), "control": mm.get("control", "mute")}
         if mm.get("hid"):
             out["mic_mute"]["hid"] = mm["hid"]
             if mm.get("wake_mode"):
                 out["mic_mute"]["wake_mode"] = mm["wake_mode"]
     if cfg.get("sources"):
         s = cfg["sources"]
-        out["sources"] = {"block": s["block"], "control": s.get("control", "select"),
+        out["sources"] = {"status": "Source", "block": s["block"], "control": s.get("control", "select"),
                           "choices": [{"label": c["label"], "value": c["value"]} for c in s["choices"]]}
     if out["idle_mode"] is None:
         out.pop("idle_mode")
@@ -273,14 +273,14 @@ refresh = function()
     Controls["Volume_" .. v.suffix].Value = clamp(block(v.block)[v.gain].Value, v.min, v.max)
     Controls["Mute_" .. v.suffix].Boolean = block(v.block)[v.mute].Boolean
   end
-  if REGLAGES.mic_mute then Controls["MicMute"].Boolean = micMuted() end
+  if REGLAGES.mic_mute then Controls[REGLAGES.mic_mute.button].Boolean = micMuted() end
   local s = REGLAGES.sources
   if s then
     local now = block(s.block)[s.control]
     for i, c in ipairs(s.choices) do
       local on = (type(c.value) == "number" and now.Value == c.value) or now.String == tostring(c.value)
       Controls["Source_" .. i].Boolean = on
-      if on then Controls["Source"].String = c.label end
+      if on then Controls[s.status].String = c.label end
     end
   end
 end
@@ -315,7 +315,7 @@ end
 
 if REGLAGES.mic_mute then
   local mm = REGLAGES.mic_mute
-  Controls["MicMute"].EventHandler = function(c)
+  Controls[mm.button].EventHandler = function(c)
     if idle() and not c.Boolean then message(REGLAGES.texts.idle_mic) else setMicMute(c.Boolean) end
     refresh()
   end

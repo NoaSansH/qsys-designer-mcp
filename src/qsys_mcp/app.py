@@ -4,7 +4,9 @@ Nothing here edits a design (that's all headless). Menus and dialog buttons are 
 UI Automation patterns (expand / invoke), so no mouse or keyboard input is injected, and screenshots
 are taken from Designer's own window (PrintWindow): both work with Designer behind other windows.
 Only opening a page or a UCI from the Design Elements panel needs a click, and so Designer in front.
-Designer opens each file in its own process, so this keeps one Designer running at a time.
+Designer opens each file in its own process. The tools only ever close the Designers they started
+themselves (their process ids are kept in a small file, so a restarted server still knows them): a
+Designer the user opened stays as it is, unsaved work included.
 """
 
 from __future__ import annotations
@@ -12,9 +14,11 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import io
+import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 
 from pywinauto import Desktop
@@ -23,10 +27,30 @@ from qsys_mcp import headless
 
 TITLE_RE = re.compile(r"^(?P<design>.*?) - Q-SYS Designer \[(?P<version>[^\]]+)\](?P<rest>.*)$")
 MAX_SHOT_WIDTH = 1600
+DESIGN_MODE = "design (not emulating or connected)"
+
+
+LAUNCHED_FILE = os.path.join(tempfile.gettempdir(), "qsys-mcp-launched.json")
 
 
 class AppError(RuntimeError):
     pass
+
+
+def _load_launched() -> set[int]:
+    try:
+        with open(LAUNCHED_FILE, encoding="utf-8") as f:
+            return {int(p) for p in json.load(f)}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def _save_launched(pids: set[int]) -> None:
+    try:
+        with open(LAUNCHED_FILE, "w", encoding="utf-8") as f:
+            json.dump(sorted(pids), f)
+    except OSError:
+        pass
 
 
 # ---- windows / processes -------------------------------------------------------------
@@ -72,6 +96,20 @@ def _invoke(el) -> None:
 class Designer:
     def __init__(self) -> None:
         self._win = None
+        self._launched: set[int] = _load_launched()
+
+    # ---- whose windows ---------------------------------------------------------------
+    def _mine(self, w) -> bool:
+        return w.process_id() in self._launched
+
+    def _remember(self, pid: int) -> None:
+        live = {w.process_id() for w in _designer_windows()}
+        self._launched = {p for p in self._launched if p in live} | {pid}
+        _save_launched(self._launched)
+
+    def _forget(self, pids) -> None:
+        self._launched -= set(pids)
+        _save_launched(self._launched)
 
     # ---- state ---------------------------------------------------------------------
     def instances(self) -> list[dict]:
@@ -80,7 +118,7 @@ class Designer:
             m = TITLE_RE.match(w.window_text())
             design = m["design"] if m else w.window_text()
             out.append({"pid": w.process_id(), "title": w.window_text(), "design": design.rstrip("*"),
-                        "unsaved_changes": design.endswith("*")})
+                        "unsaved_changes": design.endswith("*"), "opened_by_tools": self._mine(w)})
         return out
 
     def window(self):
@@ -94,7 +132,8 @@ class Designer:
         wins = _designer_windows()
         if not wins:
             raise AppError("Q-SYS Designer is not running. Use open_design to open a file.")
-        self._win = wins[0]
+        mine = [w for w in wins if self._mine(w)]
+        self._win = (mine or wins)[0]
         return self._win
 
     def status(self) -> dict:
@@ -114,18 +153,20 @@ class Designer:
     @staticmethod
     def _mode(win) -> str:
         texts = [t.window_text() for t in win.descendants(control_type="Text") if t.window_text().startswith("System is")]
-        return texts[0] if texts else "design (not emulating or connected)"
+        return texts[0] if texts else DESIGN_MODE
 
     # ---- open / close ----------------------------------------------------------------
-    def close_designs(self, discard_changes: bool = False) -> list[str]:
-        """Close every running Designer. Refuses, closing nothing, if any has unsaved changes,
-        unless discard_changes. Stops emulation first. Returns the windows closed."""
-        wins = _designer_windows()
+    def close_designs(self, discard_changes: bool = False, include_others: bool = False) -> list[str]:
+        """Close the Designers these tools started (all of them with include_others). Refuses, closing
+        nothing, if one has unsaved changes, unless discard_changes. Stops emulation first.
+        Returns the windows closed."""
+        wins = [w for w in _designer_windows() if include_others or self._mine(w)]
         dirty = [w.window_text() for w in wins if _title_unsaved(w.window_text())]
         if dirty and not discard_changes:
             raise AppError("Not closing Designer: unsaved changes in " + "; ".join(dirty) +
                            ". Save them in Designer first, or pass discard_changes=True if they don't matter.")
         closed = [self._close_instance(w, discard_changes) for w in wins]
+        self._forget(w.process_id() for w in wins)
         self._win = None
         return closed
 
@@ -171,19 +212,26 @@ class Designer:
         raise AppError(f"Designer ({title!r}, pid {pid}) did not close within 30 s")
 
     def open_design(self, path: str, discard_changes: bool = False, timeout: float = 180) -> dict:
-        """Close whatever Designer has open, then start the matching Designer version on `path`."""
+        """Close the Designers these tools started, then start the matching Designer version on `path`.
+        A Designer the user opened is left alone; if it is emulating (the emulator port is taken), this stops."""
         p = os.path.abspath(path)
         if not os.path.isfile(p) or not p.lower().endswith(".qsys"):
             raise AppError(f"No .qsys file at {p}")
         inst = headless.pick(for_file=p)
+        busy = [w.window_text() for w in _designer_windows() if not self._mine(w) and self._mode(w) != DESIGN_MODE]
+        if busy:
+            raise AppError("A Designer the user opened is emulating or connected: " + "; ".join(busy) +
+                           ". Ask them to stop it (or close it) first; it is not closed for them.")
         closed = self.close_designs(discard_changes)
+        before = {w.process_id() for w in _designer_windows()}
         subprocess.Popen([str(inst.exe), p], close_fds=True)
         want = os.path.splitext(os.path.basename(p))[0]
         deadline = time.time() + timeout
         while time.time() < deadline:
             for w in _designer_windows():
                 m = TITLE_RE.match(w.window_text())
-                if m and m["design"].rstrip("*") == want:
+                if m and m["design"].rstrip("*") == want and w.process_id() not in before:
+                    self._remember(w.process_id())
                     self._win = w
                     time.sleep(2)  # let the schematic finish loading
                     return {"opened": p, "designer": inst.version, "closed": closed, "dialogs": self.dialogs(),

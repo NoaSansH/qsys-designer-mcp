@@ -523,18 +523,20 @@ def designer_status() -> dict:
 
 @tool(APP)
 def open_design(path: str, discard_changes: bool = False) -> dict:
-    """Open a .qsys file in the Designer version that saved it. Any Designer already running is closed
-    first (emulation is stopped), so only one design is ever open. If an open design has unsaved changes,
-    nothing is closed and this fails, unless discard_changes=True: only pass that when the user said the
-    changes don't matter. Stopping emulation counts as a change (Designer records the run's values)."""
+    """Open a .qsys file in the Designer version that saved it. A Designer these tools opened before is closed
+    first (emulation is stopped); a Designer the user opened is never touched. If the tools' own design has
+    unsaved changes, nothing is closed and this fails, unless discard_changes=True: only pass that when the
+    user said the changes don't matter. Stopping emulation counts as a change (Designer records the run's
+    values). Fails if a Designer the user opened is emulating (the emulator can only run once)."""
     return designer.open_design(path, discard_changes)
 
 
 @tool(APP)
-def close_design(discard_changes: bool = False) -> dict:
-    """Close every running Designer (stopping emulation first). Fails without closing anything if a design
-    has unsaved changes, unless discard_changes=True (only when the user agreed)."""
-    return {"closed": designer.close_designs(discard_changes)}
+def close_design(discard_changes: bool = False, include_others: bool = False) -> dict:
+    """Close the Designers these tools opened (stopping emulation first). include_others=True also closes
+    the ones the user opened: only when they asked for it. Fails without closing anything if a design has
+    unsaved changes, unless discard_changes=True (only when the user agreed)."""
+    return {"closed": designer.close_designs(discard_changes, include_others)}
 
 
 @tool(APP)
@@ -542,7 +544,7 @@ async def emulate_design(path: str, test_copy: bool = True, discard_changes: boo
     """Open a design and start Designer's emulator, ready for the qrc_* tools. By default this emulates a
     test copy (in the cache folder) with every block's Script Access set to All, so QRC can see everything;
     the original file is not touched. test_copy=False emulates the file itself, with its real access
-    settings. Closes any running Designer first (see open_design for discard_changes)."""
+    settings. Closes the Designer these tools opened before, never the user's (see open_design)."""
     return await runtime.emulate(designer, emulator, path, test_copy, discard_changes)
 
 
@@ -558,7 +560,7 @@ async def calibrate_values(path: str, discard_changes: bool = False) -> dict:
     (positions are what the engine applies at startup). Emulates a test copy, sets each value over QRC,
     reads the engine's position, patches the original file, then restarts on the patched file and
     confirms each value comes up as stored, reporting any linked controls. Measured positions are cached
-    for future builds. Changes the file's stored positions only; closes any running Designer first."""
+    for future builds. Changes the file's stored positions only; closes the Designer these tools opened before, never the user's."""
     return await runtime.calibrate(designer, emulator, path, discard_changes)
 
 
@@ -568,7 +570,7 @@ async def record_snapshots(path: str, snapshots: dict, discard_changes: bool = F
     by the engine, so this emulates a test copy, sets the controls of each snapshot over QRC, presses the
     bank's Save button, saves the copy and copies the banks' saved data into `path`. snapshots:
     {"BANK": {"controller": "CODE_NAME", "snapshots": {"1": [{"component", "control", "value"}], ...}}}.
-    Only the listed banks change in `path`; closes any running Designer first."""
+    Only the listed banks change in `path`; closes the Designer these tools opened before, never the user's."""
     return await runtime.record_snapshots(designer, emulator, path, snapshots, discard_changes)
 
 
@@ -586,7 +588,7 @@ async def run_scenario(path: str, steps: list[dict], discard_changes: bool = Fal
 @tool(APP_SAFE)
 async def learn_block_sizes(path: str, discard_changes: bool = False) -> dict:
     """Let Designer draw a design once (on a test copy) and remember the real size of each kind of
-    block, so automatic layout (spec "layout") spaces blocks exactly. Closes any running Designer first."""
+    block, so automatic layout (spec "layout") spaces blocks exactly. Closes the Designer these tools opened before, never the user's."""
     return await runtime.learn_block_sizes(designer, emulator, path, discard_changes)
 
 
