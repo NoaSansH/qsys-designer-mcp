@@ -89,6 +89,7 @@ def test_teams_mute_follows_the_room_and_back():
     assert r["ok"], r
 
 
+@pytest.mark.skipif(not HAVE_LUA, reason="no Lua interpreter")
 def test_a_call_wakes_the_room_and_teams_mute_is_not_pressed_forever():
     cfg = {**CFG, "mic_mute": {**CFG["mic_mute"], "wake_mode": "Meeting"}}
     c = roomlogic.component(cfg)
