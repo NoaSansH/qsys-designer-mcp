@@ -262,6 +262,38 @@ def make_room_panel(config: dict, component: str = "ROOM_CONTROL", theme: str = 
     return out
 
 
+@tool(WRITES_FILE)
+def make_room_web(out_path: str, config: dict | None = None, spec: dict | None = None, component: str = "ROOM_CONTROL",
+                  theme: str = "nuit", core: str | None = None, subtitle: str = "", help_text: str = "",
+                  accent: str | None = None, lang: str | None = None) -> dict:
+    """The room's touch panel as one HTML5 page (no build, works offline) that drives the room logic over QRWC,
+    the Core's WebSocket API (Designer 10.0+): modes, sources, mic mute, volumes, current mode and status, all
+    read back from the Core. Give the room logic `config` (make_room_logic's), or a `spec` holding a room_logic
+    component (room_from_brief's). theme: nuit, clair or marine; accent: a #RRGGBB colour; core: the Core's
+    address baked in (else ?core=<ip> in the page address; ?key=<token> when Access Control is on; ?tls=0 for
+    ws:// when the browser doesn't trust the Core's certificate; ?demo=1 to look at it without a Core).
+    Writes out_path (a new .html). The Core needs its WebSocket service on (Core Manager > Network >
+    Services) and a running design; emulation isn't reachable by QRWC."""
+    from qsys_mcp import webpanel
+    if os.path.exists(out_path):
+        raise FileExistsError(f"{out_path} exists: pick a new file name")
+    if config is None:
+        logics = [c for c in (spec or {}).get("components", []) if "room_logic" in c and
+                  (c.get("name") == component or component == "ROOM_CONTROL")]
+        if not logics:
+            raise ValueError("give config, or a spec with a room_logic component")
+        config, component = logics[0]["room_logic"], logics[0].get("name", component)
+    page = webpanel.build(config, component, theme, lang, core, subtitle, accent, help_text)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(page)
+    url = "file:///" + os.path.abspath(out_path).replace(os.sep, "/").lstrip("/")
+    return {"path": os.path.abspath(out_path), "component": component, "controls": webpanel.controls(config),
+            "open": url + ("" if core else "?demo=1"),
+            "core_needs": ["Designer 10.0 or later on the Core", "Core Manager > Network > Services: WebSocket on",
+                           f"{component}: Script Access External or All (room_logic sets External)",
+                           "an access token (?key=...) when Access Control is on"]}
+
+
 @tool(READ_ONLY)
 def lint_uci(path: str, uci: str | None = None) -> dict:
     """Check a design's UCIs for what makes a panel hard to use: controls overlapping, elements off the
