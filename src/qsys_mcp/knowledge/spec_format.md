@@ -164,7 +164,7 @@ Notes and group boxes on the schematic:
 "global_snapshot_count": 8
 ```
 
-Named Controls (Named Controls pane) are reachable by name over QRC (`qrc_named_controls`) and from Lua (`NamedControl`). `global_snapshot_count` sets how many Global Snapshots the design has.
+Named Controls (Named Controls pane) are reachable by name over QRC (`qrc_get` with `named`) and from Lua (`NamedControl`). `global_snapshot_count` sets how many Global Snapshots the design has.
 
 ## Templates
 

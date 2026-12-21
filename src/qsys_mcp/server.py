@@ -39,12 +39,14 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 # Designer's emulator: emulation tools (emulate, calibrate, snapshots, scenarios) always talk to this one
 emulator = QrcClient(host="127.0.0.1", port=1710)
 # target of the qrc_* tools: the emulator, or a Core chosen with qrc_connect / QSYS_QRC_HOST
-qrc = QrcClient(
-    host=os.environ.get("QSYS_QRC_HOST", "127.0.0.1"),
-    port=int(os.environ.get("QSYS_QRC_PORT", "1710")),
-    user=os.environ.get("QSYS_QRC_USER"),
-    password=os.environ.get("QSYS_QRC_PASSWORD"),
-)
+def _qrc_client(host: str, port: int, user: str | None = None, password: str | None = None) -> QrcClient:
+    """The emulator gets a connection per call (it restarts under us); a Core gets a kept-open session."""
+    return QrcClient(host=host, port=port, user=user if user is not None else os.environ.get("QSYS_QRC_USER"),
+                     password=password if password is not None else os.environ.get("QSYS_QRC_PASSWORD"),
+                     persistent=host not in LOCAL_HOSTS)
+
+
+qrc = _qrc_client(os.environ.get("QSYS_QRC_HOST", "127.0.0.1"), int(os.environ.get("QSYS_QRC_PORT", "1710")))
 live_changes_allowed = False   # writes to a real Core need qrc_connect(..., allow_changes=True)
 
 
@@ -52,6 +54,36 @@ def _check_write() -> None:
     if qrc.host not in LOCAL_HOSTS and not live_changes_allowed:
         raise QrcError(f"{qrc.host} is a real Core: changing it was not allowed. Ask the user, then call "
                        "qrc_connect with allow_changes=True.")
+
+# Tool sets: QSYS_MCP_TOOLSETS="design,live" exposes only those (default: all). Fewer tools, better choices
+# by the model. design: learn, build, edit, read, check, document. designer: the Designer app, emulation,
+# calibration, snapshots, scenarios. lua: Lua checks and tests. live: qrc_* on the emulator or a Core.
+# core: a real Core (discovery, send/load, compare, pull snapshots).
+TOOLSETS = ("design", "designer", "lua", "live", "core")
+
+
+def _enabled_toolsets() -> set[str]:
+    raw = os.environ.get("QSYS_MCP_TOOLSETS", "").strip()
+    if not raw or raw.lower() == "all":
+        return set(TOOLSETS)
+    wanted = {t.strip().lower() for t in raw.split(",") if t.strip()}
+    unknown = wanted - set(TOOLSETS)
+    if unknown:
+        raise SystemExit(f"QSYS_MCP_TOOLSETS: unknown {sorted(unknown)}; choose among {', '.join(TOOLSETS)} or all")
+    return wanted
+
+
+ENABLED = _enabled_toolsets()
+REGISTERED: dict[str, str] = {}     # tool name -> its tool set (only the enabled ones)
+_section = "design"
+
+
+def toolset(name: str) -> None:
+    """Tools registered after this call belong to tool set `name`."""
+    global _section
+    assert name in TOOLSETS
+    _section = name
+
 
 EXPECTED = (AppError, QrcError, headless.HelperError, designs.SpecError, ValueError, FileExistsError, FileNotFoundError)
 
@@ -63,10 +95,14 @@ LIVE_READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotent
 LIVE_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 
 
-def tool(annotations: ToolAnnotations, *, image: bool = False):
-    """Register a tool; expected errors become ToolErrors so their message reaches the client."""
+def tool(annotations: ToolAnnotations, *, image: bool = False, group: str | None = None):
+    """Register a tool in the current tool set (or `group`), if that set is enabled; expected errors become
+    ToolErrors so their message reaches the client."""
 
     def deco(fn):
+        where = group or _section
+        if where not in ENABLED:
+            return fn
         if fn.__code__.co_flags & 0x80:  # async
             @functools.wraps(fn)
             async def wrapper(*a, **kw):
@@ -81,6 +117,7 @@ def tool(annotations: ToolAnnotations, *, image: bool = False):
                     return fn(*a, **kw)
                 except EXPECTED as e:
                     raise ToolError(str(e)) from e
+        REGISTERED[fn.__name__] = where
         return mcp.tool(annotations=annotations, structured_output=False if image else None)(wrapper)
 
     return deco
@@ -334,6 +371,8 @@ def check_design(path: str, paths: list[dict] | None = None, allow_unconnected: 
 
 # ---- Running designs in Designer ----------------------------------------------------------
 
+toolset("designer")
+
 @tool(READ_ONLY)
 def designer_status() -> dict:
     """Is Designer running, which design is open (and with which version), unsaved changes, and
@@ -442,7 +481,7 @@ def screenshot(view: str | None = None, name: str | None = None, page: str | Non
     return Image(data=data, format="png")
 
 
-@tool(READ_ONLY, image=True)
+@tool(READ_ONLY, image=True, group="design")
 def preview_design(path: str, view: str = "schematic", name: str | None = None, page: str | None = None,
                    save_to: str | None = None) -> Image:
     """Picture of a schematic page (view='schematic', name = page title, default the first) or a UCI page
@@ -475,6 +514,8 @@ def designer_check(path: str | None = None, discard_changes: bool = False) -> di
 
 
 # ---- Lua -----------------------------------------------------------------------------------
+
+toolset("lua")
 
 @tool(READ_ONLY)
 def lua_test(steps: list[dict], code: str | None = None, controls: list[dict] | None = None,
@@ -532,19 +573,132 @@ def new_plugin(name: str, category: str = "Custom", author: str = "", descriptio
 
 # ---- QRC (runtime) -------------------------------------------------------------------------
 
+toolset("live")
+
 @tool(APP_SAFE)
-async def qrc_connect(host: str = "127.0.0.1", port: int = 1710, allow_changes: bool = False) -> dict:
-    """Point the qrc_* tools at a Core (default: Designer's emulator on this PC). Credentials for a Core
-    with access control come from QSYS_QRC_USER / QSYS_QRC_PASSWORD. On a real Core the qrc_* tools only
-    read unless allow_changes=True, which the user must have asked for: it changes a live system.
-    Emulation tools keep using the local emulator whatever this is set to."""
+async def qrc_connect(host: str = "127.0.0.1", port: int = 1710, allow_changes: bool = False,
+                      user: str | None = None, password: str | None = None) -> dict:
+    """Point the qrc_* tools at a Core (default: Designer's emulator on this PC). A Core gets one session,
+    logged on once and kept open (NoOp keep-alive, reconnects by itself). Credentials for a Core with access
+    control: QSYS_QRC_USER / QSYS_QRC_PASSWORD, or user/password here only if the user typed them for this.
+    On a real Core the qrc_* tools only read unless allow_changes=True, which the user must have asked for:
+    it changes a live system. Emulation tools keep using the local emulator whatever this is set to."""
     global qrc, live_changes_allowed
-    qrc = QrcClient(host=host, port=port, user=os.environ.get("QSYS_QRC_USER"), password=os.environ.get("QSYS_QRC_PASSWORD"))
+    await qrc.close()
+    qrc = _qrc_client(host, port, user, password)
     live_changes_allowed = bool(allow_changes) and host not in LOCAL_HOSTS
     status = await qrc.status()
-    return {"host": host, "port": port, "real_core": host not in LOCAL_HOSTS, "changes_allowed": live_changes_allowed or host in LOCAL_HOSTS,
-            "status": status}
+    return {"host": host, "port": port, "real_core": host not in LOCAL_HOSTS,
+            "changes_allowed": live_changes_allowed or host in LOCAL_HOSTS, "session": qrc.info(), "status": status}
 
+
+@tool(APP_SAFE)
+async def qrc_disconnect() -> dict:
+    """Close the session with the Core and point the qrc_* tools back at Designer's emulator on this PC,
+    read and write (changes to a real Core need qrc_connect with allow_changes again)."""
+    global qrc, live_changes_allowed
+    was = qrc.host
+    await qrc.close()
+    qrc = _qrc_client("127.0.0.1", 1710)
+    live_changes_allowed = False
+    return {"disconnected_from": was, "now": "127.0.0.1:1710 (emulator)"}
+
+
+@tool(LIVE_READ)
+async def qrc_status() -> Any:
+    """Engine status of the emulating or running design: design name and code, state (Active, Standby,
+    Idle), platform, whether it's redundant or an emulator, its status code and text, and the session
+    (connected, reconnects, last EngineStatus the Core pushed)."""
+    st = await qrc.status()
+    out = dict(st) if isinstance(st, dict) else {"status": st}
+    if isinstance(st, dict):
+        out["summary"] = {"design": st.get("DesignName"), "state": st.get("State"), "redundant": st.get("IsRedundant"),
+                          "emulator": st.get("IsEmulator"), "ok": (st.get("Status") or {}).get("Code") == 0,
+                          "status": (st.get("Status") or {}).get("String")}
+    out["session"] = qrc.info()
+    return out
+
+
+@tool(LIVE_READ)
+async def qrc_list_components() -> Any:
+    """Components visible over QRC (Script Access External or All)."""
+    return await qrc.components()
+
+
+def _is_meter(c: dict) -> bool:
+    return c.get("Direction") == "Read" and c.get("Type") in ("Float", "Integer") or \
+        any(w in c.get("Name", "").lower() for w in ("meter", "peak", "rms", "level"))
+
+
+@tool(LIVE_READ)
+async def qrc_get(component: str | None = None, controls: list[str] | None = None, named: list[str] | None = None,
+                  meters_only: bool = False) -> Any:
+    """Read controls on the running design. A component's controls (all, or only `controls`), with value,
+    string, position and range; or Named Controls by name (`named`). meters_only keeps a component's
+    read-only numeric controls and meters (levels in dB), e.g. to check a signal is there."""
+    if named:
+        return await qrc.named_get(named)
+    if not component:
+        raise ValueError("give a component, or named controls")
+    if controls and not meters_only:
+        return await qrc.get(component, controls)
+    res = await qrc.controls(component)
+    if meters_only:
+        res = {**res, "Controls": [c for c in res.get("Controls", []) if _is_meter(c)
+                                   and (not controls or c["Name"] in controls)]}
+    return res
+
+
+@tool(LIVE_WRITE)
+async def qrc_set(component: str | None = None, controls: list[dict] | None = None, named: str | None = None,
+                  value: Any = None, position: float | None = None, ramp: float | None = None) -> Any:
+    """Set controls on the running design. Component controls in one call: component + controls, each
+    {"name", "value" or "position" (0..1), "ramp"? (seconds)}. Or one Named Control: named + value (or
+    position) and an optional ramp. On a real Core this changes a live system (needs allow_changes)."""
+    _check_write()
+    if named:
+        return await qrc.named_set(named, value, ramp, position)
+    if not component or not controls:
+        raise ValueError("give component and controls, or named and value")
+    return await qrc.set_many(component, controls)
+
+
+@tool(LIVE_WRITE)
+async def qrc_snapshot(bank: str, number: int, action: str = "load", ramp: float | None = None) -> Any:
+    """Recall (action "load", optional ramp in seconds) or save (action "save") snapshot `number` of a
+    snapshot bank, by the bank's name, without a Snapshot Controller. Saving overwrites that snapshot on
+    the engine. On a real Core both change a live system (needs allow_changes)."""
+    _check_write()
+    if action == "load":
+        return await qrc.snapshot_load(bank, number, ramp)
+    if action == "save":
+        return await qrc.snapshot_save(bank, number)
+    raise ValueError("action must be load or save")
+
+
+@tool(LIVE_WRITE)
+async def qrc_mixer(mixer: str, what: str, value: Any, inputs: str | None = None, outputs: str | None = None,
+                    ramp: float | None = None) -> Any:
+    """Set many mixer controls in one call. what: crosspoint_gain, crosspoint_mute, crosspoint_delay,
+    crosspoint_solo, input_gain, input_mute, input_solo, output_gain, output_mute. inputs / outputs are
+    QRC selectors: "1", "1 3 5", "1-4", "*" (all), "!2" (all but 2). Gains in dB, mutes true/false,
+    ramp in seconds for gains and delays. On a real Core this changes a live system (needs allow_changes)."""
+    _check_write()
+    return await qrc.mixer_set(mixer, what, value, inputs, outputs, ramp)
+
+
+@tool(LIVE_READ)
+async def qrc_watch(controls: list[str], component: str | None = None, seconds: float = 3.0,
+                    interval: float = 0.25) -> Any:
+    """Watch controls over time, e.g. to confirm a script ramps a gain or a meter moves. On a Core this
+    uses a change group (the engine sends only what changed: initial values, then each change with its
+    time); on the emulator it samples Component.Get. Without component, `controls` are Named Controls."""
+    return await qrc.watch_changes(component, controls, min(seconds, 30), max(interval, 0.05))
+
+
+# ---- A real Core -----------------------------------------------------------------------------
+
+toolset("core")
 
 @tool(LIVE_WRITE)
 async def save_snapshot_live(controller: str, number: int, values: list[dict] | None = None) -> dict:
@@ -640,53 +794,6 @@ def load_from_core(confirm: bool = False, wait: float = 60) -> dict:
     if not confirm:
         raise ValueError("Connecting Designer to a Core goes live: ask the user, then call again with confirm=True.")
     return designer.load_from_core(wait)
-
-
-@tool(LIVE_READ)
-async def qrc_status() -> Any:
-    """Engine status of the emulating or running design (design name, state, platform)."""
-    return await qrc.status()
-
-
-@tool(LIVE_READ)
-async def qrc_list_components() -> Any:
-    """Components visible over QRC (Script Access External or All)."""
-    return await qrc.components()
-
-
-@tool(LIVE_READ)
-async def qrc_get_controls(component: str, controls: list[str] | None = None) -> Any:
-    """All controls of a component, or only the named ones, with current values."""
-    if controls:
-        return await qrc.get(component, controls)
-    return await qrc.controls(component)
-
-
-@tool(LIVE_WRITE)
-async def qrc_set_control(component: str, control: str, value: Any, ramp: float | None = None) -> Any:
-    """Set a control on the running design (number, string or bool; optional ramp in seconds).
-    On a real Core this changes a live system."""
-    _check_write()
-    return await qrc.set(component, control, value, ramp)
-
-
-@tool(LIVE_READ)
-async def qrc_named_controls(names: list[str]) -> Any:
-    """Get Named Controls by name."""
-    return await qrc.named_get(names)
-
-
-@tool(LIVE_WRITE)
-async def qrc_set_named_control(name: str, value: Any, ramp: float | None = None) -> Any:
-    """Set a Named Control on the running design. On a real Core this changes a live system."""
-    _check_write()
-    return await qrc.named_set(name, value, ramp)
-
-
-@tool(LIVE_READ)
-async def qrc_watch(component: str, controls: list[str], seconds: float = 3.0, interval: float = 0.25) -> Any:
-    """Sample controls over time, e.g. to confirm a script ramps a gain."""
-    return await qrc.watch(component, controls, min(seconds, 30), max(interval, 0.05))
 
 
 # ---- Knowledge ------------------------------------------------------------------------------
