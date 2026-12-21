@@ -52,3 +52,20 @@ def test_check_reports_a_wire_that_is_only_drawn():
     assert [r["pass"] for r in check if r["check"].startswith("every wire")] == [False]
     design["compiled_links"] = [["A.out.1", "B.in.1"]]
     assert designs.connections(design)["not_connected"] == []
+
+
+@needs_designer
+@each_version
+def test_remove_inventory_and_snapshot_bank(inst, tmp_path):
+    out = tmp_path / "t.qsys"
+    spec = {"core": {"model": "Core 8 Flex"},
+            "inventory": [{"type": "OnVifCamera", "model": "NC12x80", "name": "Cam"}],
+            "components": [{"name": "G", "class": "gain", "script_access": "All"}],
+            "snapshot_banks": [{"name": "Modes", "count": 2, "controls": [{"component": "G", "controls": ["gain"]}]}]}
+    designs.build(spec, str(out), designer_version=inst.version)
+    names = [i["name"] for i in designs.read(str(out)).get("inventory", [])]
+    assert "Cam" in names
+    designs.edit(str(out), [{"op": "remove_inventory", "item": "Cam"}, {"op": "remove_snapshot_bank", "name": "Modes"}])
+    back = designs.read(str(out))
+    assert "Cam" not in [i["name"] for i in back.get("inventory", [])]
+    assert "Modes" not in [b["name"] for b in back.get("snapshot_banks", [])]

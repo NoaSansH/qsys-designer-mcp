@@ -30,7 +30,12 @@ jobs:
         with:
           dotnet-version: "8.0.x"
       # the .NET 8 helper must build from the shared C# sources (no Designer needed: it's all reflection)
-      - run: dotnet build helper-net8 -c Release
+      - run: dotnet publish helper-net8 -c Release -o helper-out
+      # the published helper, to commit into src/qsys_mcp/helper/net8 after a change to the C#
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helper-net8
+          path: helper-out/qhelper.*
 
   package:
     runs-on: windows-latest

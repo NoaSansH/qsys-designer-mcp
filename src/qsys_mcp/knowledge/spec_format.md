@@ -164,7 +164,7 @@ Notes and group boxes on the schematic:
 "global_snapshot_count": 8
 ```
 
-Named Controls (Named Controls pane) are reachable by name over QRC (`qrc_named_controls`) and from Lua (`NamedControl`). `global_snapshot_count` sets how many Global Snapshots the design has.
+Named Controls (Named Controls pane) are reachable by name over QRC (`qrc_get` with `named`) and from Lua (`NamedControl`). `global_snapshot_count` sets how many Global Snapshots the design has.
 
 ## Templates
 
@@ -239,6 +239,8 @@ Blocks can be placed for you, along the signal flow:
 | `add_named_control`, `remove_named_control` | `name`, `component`, `control` / `name` |
 | `set_global_snapshot_count` | `count` |
 | `rename_inventory` | `item` (its current name, the Core's too), `name`: the name Designer looks for on the network |
+| `remove_inventory` | `item`: a device's name (never the Core); remove its blocks from the schematic first |
+| `remove_snapshot_bank` | `name`: a bank of this design, with its saved snapshots; remove its Snapshot Controller first |
 | `set_uci_element` | `uci`, `page` (optional), `match` (`{"text": ...}` or `{"component", "control"}`, exactly one element), `set` (`x`, `y`, `w`, `h`, `text`, `font_size`) |
 
 Plugin blocks keep working in a saved design: their code is in the file, so their controls are available to `set_value` without the plugin being installed.

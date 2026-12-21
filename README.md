@@ -88,6 +88,7 @@ Then point your client at the `qsys-designer-mcp` command that pip installs. Any
 | `QSYS_DESIGNER_DIR` | Use this Designer folder instead of picking one automatically |
 | `QSYS_QRC_HOST`, `QSYS_QRC_PORT` | Where QRC is (default `127.0.0.1:1710`, i.e. Designer's emulator) |
 | `QSYS_QRC_USER`, `QSYS_QRC_PASSWORD` | For a Core with access control turned on |
+| `QSYS_MCP_TOOLSETS` | Only expose these tool sets, comma-separated: `design`, `designer`, `lua`, `live`, `core` (default: all). Fewer tools help the model pick the right one, e.g. `design,live` to work on files and a running system only |
 | `QSYS_MCP_CACHE` | Where the compiled helper, measured positions and test copies go (default `%LOCALAPPDATA%\qsys-designer-mcp`) |
 
 ## Using it
@@ -133,10 +134,14 @@ Some controls are linked. For example, the Flex inputs' preamp gain and sensitiv
 
 - **It won't overwrite your files.** `build_design` won't replace an existing file unless it's explicitly told to. Calibration only changes stored positions, in the file you point it at. Testing uses a copy in the cache folder.
 - **It won't throw away your work.** It never discards unsaved changes in Designer unless told to (`discard_changes=True`). Claude should only do that when you've said the changes don't matter. Stopping emulation counts as a change, because Designer records the control values from the run.
-- **A real Core is read-only by default.** Emulation tools always talk to Designer's emulator on this PC. `qrc_connect` points the `qrc_*` tools at a real Core, and changing it (`qrc_set_control`, `save_snapshot_live`...) is refused unless `allow_changes=True` was given, which only the user should decide.
-- **QRC can change a live system.** `qrc_set_control` and `qrc_set_named_control` change live values. Against the emulator that's harmless. If you point `QSYS_QRC_HOST` at a real Core, they change a working system.
+- **A real Core is read-only by default.** Emulation tools always talk to Designer's emulator on this PC. `qrc_connect` points the `qrc_*` tools at a real Core, and changing it (`qrc_set`, `qrc_mixer`, `qrc_snapshot`, `save_snapshot_live`...) is refused unless `allow_changes=True` was given, which only the user should decide.
+- **QRC can change a live system.** `qrc_set`, `qrc_mixer` and `qrc_snapshot` change live values. Against the emulator that's harmless. If you point `QSYS_QRC_HOST` at a real Core, they change a working system.
 - **Screenshots leave your machine.** The `screenshot` tool sends a picture of the Designer window to the AI model you're using. Design files themselves are read locally, and only what a tool returns is sent.
 - **Every tool is labelled.** Each one is marked read-only, writes files, or changes live state, so your client can ask before the risky ones.
+
+### QRC sessions
+
+On the emulator, each QRC call opens its own connection, because Designer restarts the emulation under the server. A real Core gets one session from `qrc_connect`: it logs on once, says `NoOp` every 30 seconds (a Core drops a connection that is quiet for 60), and reconnects by itself if the Core or the network drops it. On that session `qrc_watch` uses a change group, so the Core only sends what changed. `qrc_disconnect` closes it and goes back to the emulator.
 
 ## Licensing and QSC
 
@@ -153,10 +158,10 @@ Because it relies on undocumented internals, any Designer update could break it.
 | Learn | `designer_versions`, `probe_components`, `list_templates` |
 | Build, edit and check | `build_design`, `edit_design`, `export_design`, `read_design`, `read_snapshots`, `list_controls`, `check_design`, `check_contract`, `check_simpl`, `audit_design`, `designer_check`, `learn_block_sizes` |
 | Document | `document_design`, `compare_designs`, `make_test_uci`, `make_room_uci`, `preview_design` |
-| Run | `designer_status`, `open_design`, `close_design`, `emulate_design`, `stop_emulation`, `list_dialogs`, `dialog_button`, `screenshot` |
+| Run (`designer`, with calibration, snapshots and scenarios) | `run_scenario`, `designer_status`, `open_design`, `close_design`, `emulate_design`, `stop_emulation`, `list_dialogs`, `dialog_button`, `screenshot` |
 | Stored values and snapshots | `calibrate_values`, `record_snapshots` |
-| Real Core | `find_cores`, `compare_with_core`, `pull_core_snapshots`, `send_to_core`, `load_from_core` |
-| Runtime (QRC) | `run_scenario`, `qrc_connect`, `save_snapshot_live`, `qrc_status`, `qrc_list_components`, `qrc_get_controls`, `qrc_set_control`, `qrc_named_controls`, `qrc_set_named_control`, `qrc_watch` |
+| Real Core | `find_cores`, `compare_with_core`, `pull_core_snapshots`, `save_snapshot_live`, `send_to_core`, `load_from_core` |
+| Runtime (QRC) | `qrc_connect`, `qrc_disconnect`, `qrc_status`, `qrc_list_components`, `qrc_get`, `qrc_set`, `qrc_mixer`, `qrc_snapshot`, `qrc_watch` |
 | Lua | `lua_check`, `lua_test`, `new_plugin` |
 
 There are three resources, `qsys://spec-format`, `qsys://lua-api` and `qsys://design-guide`, plus a `review_design` prompt.
