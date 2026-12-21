@@ -28,6 +28,42 @@ class SpecError(ValueError):
     pass
 
 
+SCRIPT_OPEN = {"None": "Script", "External": "All"}
+
+
+def expand_room_logic(spec: dict) -> list[str]:
+    """A component {"name", "room_logic": {...}} becomes the room's Text Controller (see roomlogic), and the
+    blocks its logic drives get the Script Access scripts need (None -> Script, External -> All)."""
+    from qsys_mcp import roomlogic
+    problems = []
+    comps = spec.get("components", [])
+    by_name = {c.get("name"): c for c in comps}
+    for b in spec.get("snapshot_banks", []):      # a Snapshot Controller is opened like a block
+        ctl = b.get("controller")
+        if isinstance(ctl, dict):
+            by_name.setdefault(ctl.get("name", b.get("name")), ctl)
+    for i, c in enumerate(comps):
+        cfg = c.get("room_logic")
+        if cfg is None:
+            continue
+        try:
+            tc = roomlogic.component(cfg, c.get("name") or "ROOM_CONTROL")
+        except ValueError as e:
+            problems.append(f"{c.get('name')}: {e}")
+            continue
+        new = {**tc, **{k: v for k, v in c.items() if k not in ("room_logic", "text_controller", "class")}}
+        new["text_controller"] = tc["text_controller"]
+        comps[i] = new
+        for block in roomlogic.blocks_used(cfg):
+            target = by_name.get(block)
+            if target is None:
+                problems.append(f"{c.get('name')}: room_logic uses {block}, which is not a component of the spec")
+            else:
+                access = target.get("script_access", "None")
+                target["script_access"] = SCRIPT_OPEN.get(access, access)
+    return problems
+
+
 def validate(spec: dict, base_dir: str | Path | None = None) -> tuple[dict, list[str]]:
     """Check a spec and return (prepared spec, problems). Inlines text_controller.lua_file."""
     spec = copy.deepcopy(spec)
@@ -36,6 +72,7 @@ def validate(spec: dict, base_dir: str | Path | None = None) -> tuple[dict, list
         raise SpecError("spec must be a JSON object")
     pages = spec.get("pages") or ["Main"]
     spec["pages"] = pages
+    problems += expand_room_logic(spec)
     names: set[str] = set()
     placed: dict[str, str] = {}
     for i, c in enumerate(spec.get("components", [])):

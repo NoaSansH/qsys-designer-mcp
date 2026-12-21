@@ -187,6 +187,45 @@ def edit_design(path: str, ops: list[dict], out_path: str | None = None, spec_di
     return designs.edit(path, ops, out_path, spec_dir)
 
 
+@tool(WRITES_FILE)
+def make_room_logic(config: dict, name: str = "ROOM_CONTROL", path: str | None = None, out_path: str | None = None,
+                    test: bool = True) -> dict:
+    """A room's control logic as one readable Text Controller, from a short config: modes (what each sets,
+    a snapshot to recall, mic mute, volumes muted, a source), volumes (gain blocks, range, default, step),
+    the mic mute (blocks, optional Teams/Zoom HID sync), sources (a router control and its choices), the
+    idle mode. The Lua has 5 commented sections; only section 1 (RÉGLAGES) is generated, the rest is the
+    same tested engine in every room. Config format: qsys://spec-format, "Room logic". Returns the spec
+    component (or put {"name", "room_logic": config} straight in a spec), the blocks it drives, and a
+    self-test run in the Lua bench (each mode, volume limits, idle keeps mics muted, sources).
+    With path: the logic is added to that design (replacing a block of that name, same place), and the
+    blocks it drives get Script Access for scripts; written to out_path, or in place if none is given
+    (only when the user asked for that file to change)."""
+    from qsys_mcp import luatest, roomlogic
+    comp = roomlogic.component(config, name)
+    out = {"component": comp, "blocks_used": {b: sorted(c) for b, c in roomlogic.blocks_used(config).items()}}
+    if test:
+        try:
+            r = luatest.run(comp["text_controller"]["lua"], comp["text_controller"]["controls"], roomlogic.self_test(config))
+            out["self_test"] = {k: r[k] for k in ("ok", "checks", "passed", "failures", "error") if k in r}
+        except FileNotFoundError as e:
+            out["self_test"] = {"skipped": str(e)}
+    if path:
+        design = designs.read(path)
+        have = {c["name"]: c for c in design["components"]}
+        ops, placed = [], dict(comp)
+        if name in have:
+            old = have[name]
+            placed.update({k: old[k] for k in ("x", "y", "page") if old.get(k) is not None})
+            ops.append({"op": "remove_component", "component": name})
+        ops.append({"op": "add_component", "component": placed})
+        for b in out["blocks_used"]:
+            access = (have.get(b) or {}).get("script_access")
+            if access in designs.SCRIPT_OPEN:
+                ops.append({"op": "set_access", "component": b, "script_access": designs.SCRIPT_OPEN[access]})
+        out["edit"] = designs.edit(path, ops, out_path)
+    return out
+
+
 @tool(READ_ONLY)
 def list_templates() -> list[dict]:
     """The ready-made spec fragments that come with the server (conference room with a USB PC and a Dante

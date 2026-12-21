@@ -212,6 +212,31 @@ Blocks can be placed for you, along the signal flow:
 - `note` on a block puts a note under it (also with blocks you placed yourself).
 - Block sizes come from what Designer actually drew for that kind of block, learned by `learn_block_sizes` and by `record_snapshots`; otherwise they're estimated from the label and the pins. Keep labels short: Designer cuts long ones.
 
+## Room logic
+
+A room's control logic is one Text Controller that `make_room_logic` generates, or that a spec component asks for with `room_logic` instead of `class`:
+
+```json
+{"name": "ROOM_CONTROL", "x": 1200, "y": 60, "room_logic": {
+  "name": "Salle Léman", "lang": "fr",
+  "volumes": [{"name": "Salle", "block": "ROOM_VOL", "min": -40, "max": 0, "default": -20, "step": 2}],
+  "mic_mute": {"blocks": ["MIC_MUTE"], "hid": "USB_HID"},
+  "sources": {"block": "SRC", "control": "select", "choices": [{"label": "PC", "value": 1}, {"label": "HDMI", "value": 2}]},
+  "modes": [
+    {"name": "Off", "label": "Éteint", "mic_mute": true, "volumes_muted": true,
+     "set": [{"block": "DISPLAY", "control": "power", "value": false}], "snapshot": {"controller": "MODES", "number": 1}},
+    {"name": "Meeting", "label": "Réunion", "mic_mute": false, "volumes_muted": false, "source": 1},
+    {"name": "Presentation", "label": "Présentation", "volumes_muted": false, "source": 2}],
+  "start_mode": "Off", "idle_mode": "Off"}}
+```
+
+- A mode recalls its `snapshot` (a Snapshot Controller's `load_N`), then applies `set`, the mic mute, the volumes' mutes and its source. Pressing the active mode changes nothing.
+- `idle_mode`: while in it, mics and volumes stay muted whatever presses them (panel, QRC, another script), and entering it puts each volume back to its `default`.
+- `mic_mute.hid`: a USB HID Conferencing block; Teams/Zoom mute and the room mute follow each other.
+- Optional per volume: `gain_control`, `mute_control` (default `gain`, `mute`); `sources.control` defaults to `select`; `mic_mute.control` to `mute`.
+- Controls made: `Mode` and `Status` (text), `Mode_<name>`, `Volume_<name>`, `VolumeUp_<name>`, `VolumeDown_<name>`, `Mute_<name>`, `MicMute`, `Source` and `Source_<n>`: put them on a UCI.
+- The blocks it drives get Script Access for scripts (None becomes Script, External becomes All). The Lua has five commented sections; only section 1, `REGLAGES`, depends on the room.
+
 ## Exporting a design
 
 `export_design` writes any saved design back as a spec (`spec`) with its snapshot contents (`snapshots`). `build_design` on the spec gives the same design: blocks and their positions, the properties that differ from each class's defaults, stored values with their positions, wires and signal names, links by name (`signals`), notes and zones, snapshot banks and controllers, named controls, UCIs element by element. `record_snapshots` with `snapshots` then puts the snapshot contents back. Plugin blocks keep their plugin's code (`plugin_source`), so the plugin needn't be installed; Text Controllers keep their configuration as it is (`text_controller.config`) and their Lua. Core and device blocks come back as `inventory` placeables, devices with their model and settings (`set`, `usb_bridge`), and the File > Design Properties that were changed.
