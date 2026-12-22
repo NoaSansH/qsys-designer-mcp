@@ -69,7 +69,8 @@ async def emulate(designer: Designer, qrc: QrcClient, path: str, test_copy: bool
         return {"opened": opened, "emulating": False, "dialogs": started["dialogs"],
                 "detail": "Designer is showing a dialog; answer it with dialog_button, then check qrc_status."}
     st = await _wait_active(qrc, Path(target).stem)
-    out = {"opened": target, "test_copy": test_copy, "designer": opened["designer"], "emulating": True, "qrc": st}
+    out = {"opened": target, "test_copy": test_copy, "designer": opened["designer"], "emulating": True, "qrc": st,
+           "pid": opened.get("pid")}
     if notices:
         out["license_notices"] = notices   # what a real Core would need licensed (emulation runs regardless)
     return out

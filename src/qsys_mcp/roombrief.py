@@ -159,7 +159,8 @@ def _training(brief: dict, words: dict):
         base["wires"] += [[f"FLEX_IN.out.{ch}", f"AEC.in.{i}", f"Mic {i}"], [f"AEC.out.{i}", f"AMX.in.{i}", f"Mic {i} AEC"]]
     cam = {"name": brief.get("camera_name", words["camera"]),
            **{"driver": "visca", "host": "192.168.1.60"}, **(brief.get("camera") or {})}
-    spec, logic, summary, roles = _meeting({**brief, "mics": "core", "mic_inputs": mics[:2], "speakers": spk}, words)
+    spec, logic, summary, roles = _meeting({**brief, "mics": "core", "mic_inputs": (mics * 2)[:2], "speakers": spk},
+                                                  words)     # its audio is replaced below
     spec.pop("include")
     spec["components"] = base["components"] + spec["components"]
     spec["wires"] = base["wires"]

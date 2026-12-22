@@ -147,7 +147,10 @@ def test_walls_switches_and_devices_in_the_bench():
     steps = [{"set": {"control": "Mode_On", "value": 1}},
              {"expect": {"connected": True, "to": "10.0.0.20:1515"}},
              {"socket": {"to": "10.0.0.21:4352", "data": "PJLINK 0\r"}},                          # projector greets
+             {"advance": 0.5},                                                                   # one command at a time
              {"expect": {"sent": "%1POWR 1\r%1INPT 31\r", "to": "10.0.0.21:4352"}},
+             {"advance": 8.5},                                                                   # warmed up: input again
+             {"expect": {"sent": "%1INPT 31\r", "to": "10.0.0.21:4352"}},
              {"socket": {"to": "10.0.0.21:4352", "data": "%1POWR=0\r"}},                          # it says it is off
              {"expect": {"control": "Dev_Projecteur_Power", "value": False}},
              {"set": {"component": "GPIO", "control": "input_1", "value": True}},                 # sensor: wall 1-2 open
@@ -172,6 +175,9 @@ def test_pressing_the_active_mode_puts_its_walls_back():
              {"expect": {"component": "ROUTE", "control": "input_2_output_3_mute", "value": True}},
              {"set": {"control": "Mode_All", "value": 1}},                                         # pressed again
              {"expect": {"control": "Wall_Mur_2_3", "value": True}},
+             {"expect": {"control": "Wall_Mur_1_2", "value": False}},                              # its sensor says closed
+             {"expect": {"component": "ROUTE", "control": "input_2_output_3_mute", "value": False}},
+             {"set": {"component": "GPIO", "control": "input_1", "value": True}},                  # the wall really opens
              {"expect": {"component": "ROUTE", "control": "input_1_output_3_mute", "value": False}},
              {"expect": {"control": "Mode_All", "value": True}}]
     r = luatest.run(c["text_controller"]["lua"], c["text_controller"]["controls"], steps)
@@ -216,4 +222,98 @@ def test_the_camera_follows_who_speaks():
     assert r["ok"], r
     import re
     presets = re.findall(r"\\1\\4\?\\2\\(\d+)", r["sent"][cam])               # VISCA preset recalls, in order
-    assert presets == ["0", "0", "2", "0"], r["sent"][cam]     # wide at boot and on Meeting, mic 2 (not the cough on 3), wide again
+    assert presets == ["0", "2", "0"], r["sent"][cam]     # wide (boot and Meeting, sent once), mic 2 (not the cough on 3), wide again
+
+
+def test_lua_strings_keep_every_control_character():
+    assert roomlogic._lua("a\r\nb\t\x01\"\\") == '"a\\r\\nb\\t\\001\\"\\\\"'
+    with pytest.raises(ValueError):
+        roomlogic._lua(float("nan"))
+
+
+def test_screen_inputs_must_be_numbers():
+    bad = {**ROOMS3, "devices": [{"name": "Écran", "driver": "samsung_mdc", "host": "10.0.0.20", "inputs": {"On": "HDMI1"}}]}
+    assert any("must be a number" in p for p in roomlogic.validate(bad))
+
+
+DEV = {"name": "Dev", "volumes": [{"name": "Salle", "block": "VOL"}],
+       "mic_mute": {"blocks": ["MIC"]},
+       "devices": [{"name": "TV", "driver": "sony_bravia", "host": "10.0.0.30", "inputs": {"On": 1}},
+                   {"name": "Proj", "driver": "pjlink", "host": "10.0.0.31", "password": "x", "inputs": {"On": 31}},
+                   {"name": "Sel", "driver": "extron_sis", "host": "10.0.0.32", "password": "bad", "inputs": {"On": 2}}],
+       "modes": [{"name": "Off", "volumes_muted": True}, {"name": "On", "volumes_muted": False, "mic_mute": False},
+                 {"name": "Odd", "mic_mute": False, "volumes_muted": False}],
+       "idle_mode": "Odd"}
+
+
+@pytest.mark.skipif(not HAVE_LUA, reason="no Lua interpreter")
+def test_devices_acks_passwords_and_queue():
+    c = roomlogic.component(DEV)
+    tv, pj, sel = "10.0.0.30:20060", "10.0.0.31:4352", "10.0.0.32:23"
+    steps = [{"set": {"control": "Mode_On", "value": 1}}, {"advance": 1},
+             {"socket": {"to": tv, "data": "*SAPOWR0000000000000000\n"}},                 # "done" for the power command
+             {"expect": {"control": "Dev_TV_Power", "value": True}},                      # not read as "off"
+             {"socket": {"to": tv, "data": "*SNPOWR0000000000000000\n"}},                 # the TV says it went off
+             {"expect": {"control": "Dev_TV_Power", "value": False}},
+             {"socket": {"to": pj, "data": "PJLINK 1 498e4a67\r"}}, {"advance": 1},
+             {"expect": {"sent": "%1POWR 1\r", "to": pj}},                                # bench has no md5: digest empty
+             {"socket": {"to": pj, "data": "PJLINK ERRA\r"}},
+             {"expect": {"control": "Dev_Proj_Status", "string": "Proj : mot de passe refusé"}},
+             {"socket": {"to": sel, "data": "Password:"}},
+             {"expect": {"sent": "bad\r", "to": sel}},
+             {"socket": {"to": sel, "data": "Password:"}},                                # asked again: wrong
+             {"expect": {"control": "Dev_Sel_Status", "string": "Sel : mot de passe refusé"}},
+             {"advance": 10},
+             {"expect": {"sent": "", "to": sel}}]                                         # never tries it again
+    r = luatest.run(c["text_controller"]["lua"], c["text_controller"]["controls"], steps)
+    assert r["ok"], r
+
+
+@pytest.mark.skipif(not HAVE_LUA, reason="no Lua interpreter")
+def test_the_off_mode_mutes_everything_whatever_it_says():
+    c = roomlogic.component(DEV)
+    steps = [{"set": {"control": "Mode_On", "value": 1}},
+             {"expect": {"component": "MIC", "control": "mute", "value": False}},
+             {"set": {"control": "Mode_Odd", "value": 1}},
+             {"expect": {"component": "MIC", "control": "mute", "value": True}},
+             {"expect": {"component": "VOL", "control": "mute", "value": True}}]
+    r = luatest.run(c["text_controller"]["lua"], c["text_controller"]["controls"], steps)
+    assert r["ok"], r
+
+
+@pytest.mark.skipif(not HAVE_LUA, reason="no Lua interpreter")
+def test_opening_a_wall_joins_volumes_and_an_inverted_sensor_is_read_at_start():
+    cfg = {**ROOMS3, "devices": [], "partitions": {**ROOMS3["partitions"], "walls": [
+        {"name": "Mur 1-2", "sensor": {"block": "GPIO", "control": "input_1", "invert": True}}, {"name": "Mur 2-3"}]}}
+    c = roomlogic.component(cfg)
+    steps = [{"expect": {"control": "Wall_Mur_1_2", "value": True}},                       # input low = open
+             {"set": {"component": "GPIO", "control": "input_1", "value": True}},
+             {"expect": {"control": "Wall_Mur_1_2", "value": False}},
+             {"set": {"control": "Mode_On", "value": 1}},
+             {"set": {"control": "Volume_Salle_2", "value": -6}},
+             {"set": {"control": "Mute_Salle_3", "value": 1}},
+             {"set": {"control": "Wall_Mur_2_3", "value": 1}},                               # room 3 joins room 2
+             {"expect": {"component": "VOL_3", "control": "gain", "value": -6}},
+             {"expect": {"component": "VOL_3", "control": "mute", "value": False}}]
+    r = luatest.run(c["text_controller"]["lua"], c["text_controller"]["controls"], steps)
+    assert r["ok"], r
+
+
+@pytest.mark.skipif(not HAVE_LUA, reason="no Lua interpreter")
+def test_camera_follow_off_cancels_and_the_speaker_on_screen_is_kept():
+    from qsys_mcp import roombrief
+    logic = next(c for c in roombrief.build({"type": "training", "camera": {"host": "10.0.0.60"}})["spec"]["components"]
+                 if "room_logic" in c)["room_logic"]
+    c = roomlogic.component(logic)
+    cam = "10.0.0.60:5678"
+    amx = lambda n, v: {"set": {"component": "AMX", "control": f"channel_{n}_open", "value": v}}
+    steps = [{"set": {"control": "Mode_Meeting", "value": 1}}, {"advance": 0.5},
+             amx(1, True), {"advance": 2},                       # mic 1 on screen
+             amx(2, True), {"advance": 3},                       # mic 2 talks too: mic 1 still talks, stay
+             amx(1, False), {"advance": 0.3},                    # mic 1 stops: mic 2 has talked long enough
+             {"set": {"control": "CameraFollow", "value": 0}},   # follow off: wide, and nothing pending
+             amx(2, False), amx(3, True), {"advance": 8}]
+    r = luatest.run(c["text_controller"]["lua"], c["text_controller"]["controls"], steps)
+    assert r["ok"], r
+    import re
+    assert re.findall(r"\\1\\4\?\\2\\(\d+)", r["sent"][cam]) == ["0", "1", "2", "0"], r["sent"][cam]

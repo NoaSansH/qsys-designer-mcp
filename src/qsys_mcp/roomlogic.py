@@ -45,10 +45,12 @@ IDENT = re.compile(r"[^A-Za-z0-9_]")
 TEXTS = {
     "fr": {"ready": "Salle prête.", "idle_mic": "Les micros restent coupés salle éteinte.",
            "idle_vol": "Allumez la salle pour régler le volume.", "mode": "Mode : ",
-           "online": "connecté", "offline": "hors ligne"},
+           "online": "connecté", "offline": "hors ligne", "bad_password": "mot de passe refusé",
+           "bad_command": "commande impossible : ", "sensor": "Le capteur de la cloison décide de son état."},
     "en": {"ready": "Room ready.", "idle_mic": "Mics stay muted while the room is off.",
            "idle_vol": "Turn the room on to change the volume.", "mode": "Mode: ",
-           "online": "online", "offline": "offline"},
+           "online": "online", "offline": "offline", "bad_password": "password refused",
+           "bad_command": "can't send: ", "sensor": "The partition sensor decides this wall."},
 }
 DRIVER_PORTS = {"pjlink": 4352, "samsung_mdc": 1515, "sony_bravia": 20060, "extron_sis": 23, "visca": 5678, "raw": None}
 
@@ -60,6 +62,9 @@ def ident(name: str) -> str:
     return s if s[0].isalpha() else "X" + s
 
 
+_LUA_ESC = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
 def _lua(v, indent: str = "") -> str:
     """A Python value as a readable Lua literal (tables over several lines when they hold tables)."""
     if v is None:
@@ -67,9 +72,12 @@ def _lua(v, indent: str = "") -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, (int, float)):
+        if v != v or v in (float("inf"), float("-inf")):
+            raise ValueError(f"{v} is not a number Lua can hold")
         return repr(v)
     if isinstance(v, str):
-        return '"' + v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+        return '"' + "".join(_LUA_ESC.get(c) or (f"\\{ord(c):03d}" if ord(c) < 32 or ord(c) == 127 else c)
+                             for c in v) + '"'
     inner = indent + "  "
     if isinstance(v, list):
         if not v:
@@ -136,6 +144,10 @@ def validate(cfg: dict) -> list[str]:
             problems.append("devices: each needs a name and a host (IP address)")
         if drv == "raw" and not (d.get("commands") and d.get("port")):
             problems.append(f"device {d.get('name')}: a raw device needs its port and commands")
+        if drv in ("samsung_mdc", "sony_bravia", "visca"):
+            for mn, x in (d.get("inputs") or {}).items():
+                if isinstance(x, bool) or not isinstance(x, (int, float)) and not str(x).strip().isdigit():
+                    problems.append(f"device {d.get('name')}: input for {mn!r} must be a number ({x!r})")
         for mn in list(d.get("on_in") or []) + list((d.get("inputs") or {}).keys()):
             if mn not in names:
                 problems.append(f"device {d.get('name')}: {mn!r} is not one of the modes {names}")
@@ -227,7 +239,9 @@ def settings(cfg: dict) -> dict:
         pt = cfg["partitions"]
         out["partitions"] = {"block": pt["block"], "rooms": len(pt["rooms"]), "link_volumes": bool(pt.get("link_volumes")),
                              "walls": [{"name": w["name"], "button": f"Wall_{ident(w['name'])}",
-                                        **({"sensor": dict(w["sensor"])} if w.get("sensor") else {})}
+                                        **({"sensor": {"block": w["sensor"]["block"], "control": w["sensor"]["control"],
+                                                       "invert": bool(w["sensor"].get("invert"))}}
+                                           if w.get("sensor") else {})}
                                        for w in pt["walls"]]}
     if cfg.get("devices"):
         live = [m["name"] for m in cfg["modes"] if m["name"] != cfg.get("idle_mode")]
@@ -238,6 +252,7 @@ def settings(cfg: dict) -> dict:
                  "port": int(d.get("port") or DRIVER_PORTS[d["driver"]]),
                  "power": f"Dev_{n}_Power", "status": f"Dev_{n}_Status",
                  "on_in": list(d.get("on_in") or live), "inputs": dict(d.get("inputs") or {})}
+            e["warmup"] = float(d.get("warmup", 8 if d["driver"] in ("pjlink", "samsung_mdc", "sony_bravia") else 0))
             for k in ("id", "password", "commands"):
                 if d.get(k) is not None:
                     e[k] = d[k]
@@ -356,12 +371,29 @@ local function leaders()
   end
   return lead
 end
+local function sensorOpen(w)                  -- a partition sensor: true when the wall is open
+  local v = block(w.sensor.block)[w.sensor.control].Boolean
+  if w.sensor.invert then return not v end
+  return v
+end
 local function applyWalls()
   local p = REGLAGES.partitions
   if not p then return end
+  for i, w in ipairs(p.walls) do                 -- the sensor wins over buttons and modes
+    if w.sensor then walls[i] = sensorOpen(w) end
+  end
   local lead, route = leaders(), block(p.block)
   for o = 1, p.rooms do
     for i = 1, p.rooms do route["input_" .. i .. "_output_" .. o .. "_mute"].Boolean = (i ~= lead[o]) end
+  end
+  if p.link_volumes then                         -- joined rooms take the volume and mute of the first one
+    for r = 1, p.rooms do
+      local v, l = REGLAGES.volumes[r], REGLAGES.volumes[lead[r]]
+      if v and l and r ~= lead[r] then
+        block(v.block)[v.gain].Value = block(l.block)[l.gain].Value
+        block(v.block)[v.mute].Boolean = block(l.block)[l.mute].Boolean
+      end
+    end
   end
 end
 
@@ -385,7 +417,8 @@ local DRIVERS = {
   sony_bravia = {
     power = function(d, on) return "*SCPOWR" .. string.rep("0", 15) .. (on and "1" or "0") .. "\n" end,
     input = function(d, x) return "*SCINPT00000001" .. string.format("%08d", tonumber(x)) .. "\n" end,   -- HDMI x
-    parse = function(d, data) local v = data:match("%*SAPOWR%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d(%d)"); if v then return v == "1" end end },
+    -- only notifications: an answer (*SA) to a command is an acknowledgement, not the power state
+    parse = function(d, data) local v = data:match("%*SNPOWR%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d(%d)"); if v then return v == "1" end end },
   extron_sis = {
     input = function(d, x) return tostring(x) .. "!" end },
   visca = {
@@ -397,79 +430,137 @@ local DRIVERS = {
 }
 local function hex(s) return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end)) end
 
+local function devState(d, text) Controls[d.status].String = d.name .. " : " .. text end
+local GAP = 0.3                                 -- seconds between two commands to the same device
 local function devFlush(d)
-  while d.ready and #d.queue > 0 do d.sock:Write(d.prefix .. table.remove(d.queue, 1)) end
+  if not d.ready or d.flushing or #d.queue == 0 then return end
+  local item = table.remove(d.queue, 1)
+  d.sock:Write(d.prefix .. item.data)
+  d.prefix = ""                                -- PJLink: the password digest goes with the first command only
+  d.flushing = true
+  Timer.CallAfter(function() d.flushing = false; devFlush(d) end, GAP)
 end
-local function devSend(d, data)
+local function devConnect(d)
+  if d.ready or d.connecting or d.failed then return end
+  d.connecting = true
+  d.sock:Connect(d.host, d.port)
+end
+local function devSend(d, kind, data)
   if not data or data == "" then return end
-  table.insert(d.queue, data)
-  if d.ready then devFlush(d)
-  elseif not d.connecting then d.connecting = true; d.sock:Connect(d.host, d.port) end
+  for i = #d.queue, 1, -1 do                   -- a newer power or input replaces the one still waiting
+    if d.queue[i].kind == kind then table.remove(d.queue, i) end
+  end
+  table.insert(d.queue, { kind = kind, data = data })
+  if d.ready then devFlush(d) else devConnect(d) end
+end
+local function devCommand(d, what, x)
+  local f = DRIVERS[d.driver][what]
+  if not f then return end
+  local ok, data = pcall(f, d, x)
+  if ok then devSend(d, what, data)
+  else devState(d, REGLAGES.texts.bad_command .. tostring(x)); print(d.name .. ": " .. tostring(data)) end
 end
 local function devPower(d, on)
-  local f = DRIVERS[d.driver].power
-  if f then devSend(d, f(d, on)) end
+  devCommand(d, "power", on)
   d.on = on
 end
-local function devInput(d, x)
-  local f = DRIVERS[d.driver].input
-  if f and x ~= nil then devSend(d, f(d, x)) end
+local function devInput(d, x, wasOn)
+  if x == nil then return end
+  devCommand(d, "input", x)
+  if not wasOn and (d.warmup or 0) > 0 then      -- many screens ignore the input while they start: say it again
+    local gen = (d.inputGen or 0) + 1
+    d.inputGen = gen
+    Timer.CallAfter(function() if d.on and d.inputGen == gen then devCommand(d, "input", x) end end, d.warmup)
+  end
 end
-local function devState(d, text) Controls[d.status].String = d.name .. " : " .. text end
 
 local devices = {}
 for _, d in ipairs(REGLAGES.devices or {}) do
   d.queue, d.prefix, d.ready, d.connecting, d.on = {}, "", false, false, false
   d.sock = TcpSocket.New()
-  d.sock.ReadTimeout, d.sock.WriteTimeout, d.sock.ReconnectTimeout = 0, 0, 5
+  d.sock.ReadTimeout, d.sock.WriteTimeout, d.sock.ReconnectTimeout = 0, 0, 0   -- reconnects below, one path only
+  local function waitsForLogin()
+    return DRIVERS[d.driver].greeting or (d.driver == "extron_sis" and d.password ~= nil)
+  end
   d.sock.EventHandler = function(sock, evt, err)
     if evt == TcpSocket.Events.Connected then
       d.connecting = false
+      d.passwordSent = false
       devState(d, REGLAGES.texts.online)
-      if not DRIVERS[d.driver].greeting then d.ready = true; devFlush(d) end
+      if not waitsForLogin() then d.ready = true; devFlush(d) end
     elseif evt == TcpSocket.Events.Data then
       local data = sock:Read(sock.BufferLength)
-      if d.driver == "pjlink" and data:find("PJLINK 1 ", 1, true) then      -- password: md5(seed .. password)
+      if d.driver == "pjlink" and data:find("PJLINK ERRA", 1, true) then
+        d.failed = true; d.queue = {}
+        devState(d, REGLAGES.texts.bad_password); sock:Disconnect()
+      elseif d.driver == "pjlink" and data:find("PJLINK 1 ", 1, true) then      -- password: md5(seed .. password)
         local seed = data:match("PJLINK 1 (%w+)")
-        local digest = Crypto and Crypto.Digest and Crypto.Digest("md5", seed .. (d.password or "")) or ""
-        d.prefix = (#digest == 16) and hex(digest) or digest
+        local ok, digest = pcall(function() return Crypto.Digest("md5", seed .. (d.password or "")) end)
+        if not ok or type(digest) ~= "string" then digest = "" end
+        d.prefix = ((#digest == 16) and hex(digest) or digest):lower()
         d.ready = true; devFlush(d)
       elseif d.driver == "pjlink" and data:find("PJLINK 0", 1, true) then
         d.ready = true; devFlush(d)
       elseif d.driver == "extron_sis" and data:find("Password:", 1, true) then
-        sock:Write((d.password or "") .. "\r")
+        if d.passwordSent then                                        -- asked again: the password is wrong
+          d.failed = true; d.queue = {}
+          devState(d, REGLAGES.texts.bad_password); sock:Disconnect()
+        else
+          d.passwordSent = true
+          sock:Write((d.password or "") .. "\r")
+        end
+      elseif d.driver == "extron_sis" and not d.ready and data:find("Login", 1, true) then
+        d.ready = true; devFlush(d)
       else
         local parse = DRIVERS[d.driver].parse
-        local on = parse and parse(d, data)
-        if on ~= nil then d.on = on; refresh() end
+        local ok, on = pcall(function() return parse and parse(d, data) end)
+        if ok and on ~= nil then d.on = on; refresh() end
       end
     else                                                    -- closed, error, timeout: reconnect if needed
-      d.ready, d.connecting, d.prefix = false, false, ""
-      if evt ~= TcpSocket.Events.Closed then devState(d, REGLAGES.texts.offline) end
-      if #d.queue > 0 then Timer.CallAfter(function()
-        if not d.ready and not d.connecting then d.connecting = true; d.sock:Connect(d.host, d.port) end end, 5) end
+      d.ready, d.connecting, d.prefix, d.flushing = false, false, "", false
+      if evt ~= TcpSocket.Events.Closed and not d.failed then devState(d, REGLAGES.texts.offline) end
+      if #d.queue > 0 and not d.failed then Timer.CallAfter(function() devConnect(d) end, 5) end
     end
   end
   devState(d, REGLAGES.texts.offline)                  -- until it answers
   devices[#devices + 1] = d
 end
 
--- la caméra suit le micro qui parle
+-- la caméra suit le micro qui parle : vérifié 10 fois par seconde
 local follow = REGLAGES.camera_follow
-local followOn, followGen, followAt = true, 0, nil
+local followOn, followAt, followClock, openSince, lastOpen = true, nil, 0, {}, nil
+local TICK = 0.1
 local function shoot(x)
   if not x then return end
   if x.snapshot then block(x.snapshot.controller)["load_" .. x.snapshot.number]:Trigger()
   elseif x.device then
-    for _, d in ipairs(devices) do if d.name == x.device then devInput(d, x.preset) end end
+    for _, d in ipairs(devices) do if d.name == x.device then devInput(d, x.preset, true) end end
   end
 end
 local function gateOpen(m) return block(m.gate.block)[m.gate.control].Boolean end
-local function anyGateOpen()
-  for _, m in ipairs(follow.mics) do if gateOpen(m) then return true end end
-  return false
-end
 local function goHome() followAt = nil; shoot(follow.home) end
+local function followReset() openSince, lastOpen = {}, nil; goHome() end
+local function followTick()
+  followClock = followClock + TICK
+  if idle() or not followOn then return end
+  local any, best = false, nil
+  for i, m in ipairs(follow.mics) do
+    if gateOpen(m) then
+      any = true
+      openSince[i] = openSince[i] or followClock
+      if followClock - openSince[i] >= follow.hold - 1e-6 and (not best or openSince[i] > openSince[best]) then best = i end
+    else
+      openSince[i] = nil
+    end
+  end
+  if any then lastOpen = followClock end
+  if followAt and openSince[followAt] then return end          -- the person on screen still talks: stay
+  if best then
+    if best ~= followAt then followAt = best; shoot(follow.mics[best].shot) end
+  elseif followAt and not any and lastOpen and followClock - lastOpen >= follow.release - 1e-6 then
+    goHome()                                                    -- silence long enough: wide shot
+  end
+end
 
 local function setMode(name)
   local m = modesByName[name]
@@ -478,9 +569,11 @@ local function setMode(name)
   current = name
   if m.snapshot then block(m.snapshot.controller)["load_" .. m.snapshot.number]:Trigger() end
   for _, s in ipairs(m.set or {}) do setControl(s.block, s.control, s.value) end
-  if m.mic_mute ~= nil then setMicMute(m.mic_mute) end
+  if idle() then setMicMute(true)                -- off: mics and sound always muted, whatever the mode says
+  elseif m.mic_mute ~= nil then setMicMute(m.mic_mute) end
   for _, v in ipairs(REGLAGES.volumes) do
-    if m.volumes_muted ~= nil then block(v.block)[v.mute].Boolean = m.volumes_muted end
+    if idle() then block(v.block)[v.mute].Boolean = true
+    elseif m.volumes_muted ~= nil then block(v.block)[v.mute].Boolean = m.volumes_muted end
     if entering and idle() then setVolume(v, v.default) end      -- the next session starts at a safe level
   end
   if m.source then setSource(m.source) end
@@ -494,10 +587,11 @@ local function setMode(name)
   for _, d in ipairs(devices) do
     local on = false
     for _, n in ipairs(d.on_in) do if n == name then on = true end end
+    local wasOn = d.on
     if entering or d.on ~= on then devPower(d, on) end
-    if on and d.inputs[name] ~= nil then devInput(d, d.inputs[name]) end
+    if on and d.inputs[name] ~= nil then devInput(d, d.inputs[name], wasOn) end
   end
-  if follow and entering then followGen = followGen + 1; goHome() end      -- after the camera is powered
+  if follow and entering then followReset() end      -- after the camera is powered
   message(REGLAGES.texts.mode .. m.label)
   print("MODE -> " .. name)
   refresh()
@@ -622,34 +716,39 @@ end
 if REGLAGES.partitions then
   for i, w in ipairs(REGLAGES.partitions.walls) do
     walls[i] = false
-    Controls[w.button].EventHandler = function(c) walls[i] = c.Boolean; applyWalls(); refresh() end
+    Controls[w.button].EventHandler = function(c)
+      walls[i] = c.Boolean
+      if w.sensor and sensorOpen(w) ~= c.Boolean then message(REGLAGES.texts.sensor) end
+      applyWalls(); refresh()
+    end
     if w.sensor then                                         -- the partition sensor wins
-      block(w.sensor.block)[w.sensor.control].EventHandler = function(c) walls[i] = c.Boolean; applyWalls(); refresh() end
+      block(w.sensor.block)[w.sensor.control].EventHandler = function() applyWalls(); refresh() end
     end
   end
   applyWalls()
 end
 
 for _, d in ipairs(devices) do
-  Controls[d.power].EventHandler = function(c) devPower(d, c.Boolean); refresh() end
+  Controls[d.power].EventHandler = function(c)
+    d.failed = false                                -- pressed by hand: try again even after a refused password
+    devPower(d, c.Boolean); refresh()
+  end
 end
 
 if follow then
-  Controls[follow.button].EventHandler = function(c) followOn = c.Boolean; if not followOn then goHome() end; refresh() end
-  for i, m in ipairs(follow.mics) do
+  Controls[follow.button].EventHandler = function(c)
+    followOn = c.Boolean
+    if not followOn then followReset() end
+    refresh()
+  end
+  for i, m in ipairs(follow.mics) do                 -- note when a mic opens, between two checks
     block(m.gate.block)[m.gate.control].EventHandler = function(c)
-      if idle() or not followOn then return end
-      followGen = followGen + 1
-      local g = followGen
-      if c.Boolean then                                     -- a mic opens: go to it if it is still open after hold
-        Timer.CallAfter(function()
-          if g == followGen and gateOpen(m) and followAt ~= i then followAt = i; shoot(m.shot) end
-        end, follow.hold)
-      elseif not anyGateOpen() then                         -- silence: back to the wide shot after release
-        Timer.CallAfter(function() if g == followGen and not anyGateOpen() then goHome() end end, follow.release)
-      end
+      if c.Boolean then openSince[i] = openSince[i] or followClock else openSince[i] = nil end
     end
   end
+  local t = Timer.New()
+  t.EventHandler = followTick
+  t:Start(TICK)
 end
 
 setMode(REGLAGES.start_mode)
@@ -753,16 +852,23 @@ def self_test(cfg: dict) -> list[dict]:
     part = s.get("partitions")
     if part:
         n = len(part["walls"])
-        steps += [{"set": {"control": w["button"], "value": 0}} for w in part["walls"]]   # from all closed
+
+        def wall(w, is_open, label=None):         # a wall with a sensor is moved by its sensor
+            if w.get("sensor"):
+                x = {"set": {"component": w["sensor"]["block"], "control": w["sensor"]["control"],
+                             "value": bool(is_open) != w["sensor"]["invert"]}}
+            else:
+                x = {"set": {"control": w["button"], "value": int(is_open)}}
+            return {**x, "label": label} if label else x
+        steps += [wall(w, False) for w in part["walls"]]                       # from all closed
         for k in range(n + 1):                    # walls opened one by one, then all closed again
             walls = [i < k for i in range(n)]
             if k:
-                steps.append({"set": {"control": part["walls"][k - 1]["button"], "value": 1}, "label": f"{k} wall(s) open"})
+                steps.append(wall(part["walls"][k - 1], True, f"{k} wall(s) open"))
             for key, mute in wall_routing(part, walls).items():
                 b, c = key.split(".", 1)
                 steps.append({"expect": {"component": b, "control": c, "value": mute}})
-        for w in part["walls"]:
-            steps.append({"set": {"control": w["button"], "value": 0}})
+        steps += [wall(w, False) for w in part["walls"]]
     for d in s.get("devices", []):
         if d["driver"] in ("pjlink", "extron_sis") or (d["driver"] == "raw" and "on" not in d.get("commands", {})):
             continue                              # these answer a greeting first, or have no power command

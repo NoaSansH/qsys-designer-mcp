@@ -189,3 +189,19 @@ def test_menu_waits_until_designer_fills_it(monkeypatch):
     monkeypatch.setattr(app.time, "sleep", lambda s: None)
     app.Designer().menu_when_ready("File->Emulate")
     assert calls == ["File->Emulate"] * 3
+
+
+def test_a_reused_pid_is_not_taken_for_a_launched_designer(monkeypatch, launched):
+    """Windows gives a dead Designer's pid to another program: never close that program's window."""
+    starts = {7: 100, 8: 200, os.getpid(): 1}
+    monkeypatch.setattr(app, "_start_time", lambda pid: starts.get(pid))
+    app._save_launched({7: os.getpid(), 8: os.getpid()})
+    starts[8] = 999                                                       # pid 8 is now another process
+    assert app._load_launched() == {7: os.getpid()}
+
+
+def test_close_only_the_given_window(monkeypatch, launched):
+    wins = [FakeWindow("Check - Q-SYS Designer [10.5.0]", 1), FakeWindow("Opened earlier - Q-SYS Designer [10.5.0]", 2)]
+    monkeypatch.setattr(app, "_designer_windows", lambda: wins)
+    monkeypatch.setattr(app.Designer, "_close_instance", lambda self, w, discard: (w.close(), w.title)[1])
+    assert mine(1, 2).close_designs(True, pids=[1]) == [wins[0].title] and not wins[1].closed

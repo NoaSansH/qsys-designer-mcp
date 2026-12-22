@@ -37,15 +37,48 @@ class AppError(RuntimeError):
     pass
 
 
+def _start_time(pid: int) -> int | None:
+    """When the process started (Windows FILETIME), to tell it from a later process given the same pid."""
+    try:
+        k32 = ctypes.windll.kernel32
+    except AttributeError:
+        return None
+    h = k32.OpenProcess(0x1000, False, pid)            # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        times = [ctypes.c_ulonglong() for _ in range(4)]
+        if not k32.GetProcessTimes(h, *(ctypes.byref(t) for t in times)):
+            return None
+        return times[0].value
+    finally:
+        k32.CloseHandle(h)
+
+
 def _load_launched() -> dict[int, int]:
     """{Designer pid: pid of the MCP server that launched it}. Several servers (one per Claude session) share
-    the file; a list from an earlier version has no owner."""
+    the file; a list from an earlier version has no owner. An entry whose pid now belongs to another process
+    (Windows reuses pids) is dropped; an owner whose pid was reused counts as stopped (0)."""
     try:
         with open(LAUNCHED_FILE, encoding="utf-8") as f:
             raw = json.load(f)
         if isinstance(raw, list):
             return {int(p): 0 for p in raw}
-        return {int(p): int(o) for p, o in raw.items()}
+        out = {}
+        for p, o in raw.items():
+            p = int(p)
+            if isinstance(o, dict):
+                owner = int(o.get("owner", 0))
+                now = _start_time(p)
+                if o.get("start") and now is not None and now != o["start"]:
+                    continue                           # not the Designer that was launched
+                owner_now = _start_time(owner) if owner else None
+                if owner and o.get("owner_start") and owner_now is not None and owner_now != o["owner_start"]:
+                    owner = 0
+                out[p] = owner
+            else:
+                out[p] = int(o)
+        return out
     except (OSError, ValueError, TypeError, AttributeError):
         return {}
 
@@ -53,7 +86,8 @@ def _load_launched() -> dict[int, int]:
 def _save_launched(owners: dict[int, int]) -> None:
     try:
         with open(LAUNCHED_FILE, "w", encoding="utf-8") as f:
-            json.dump({str(p): o for p, o in sorted(owners.items())}, f)
+            json.dump({str(p): {"owner": o, "start": _start_time(p), "owner_start": _start_time(o) if o else None}
+                       for p, o in sorted(owners.items())}, f)
     except OSError:
         pass
 
@@ -86,7 +120,7 @@ def _process_alive(pid: int) -> bool:
     k32 = ctypes.windll.kernel32
     h = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
     if not h:
-        return False
+        return k32.GetLastError() == 5           # access denied: it exists, it belongs to someone else
     try:
         return k32.WaitForSingleObject(h, 0) == 0x102  # WAIT_TIMEOUT: still running
     finally:
@@ -187,11 +221,13 @@ class Designer:
         return texts[0] if texts else DESIGN_MODE
 
     # ---- open / close ----------------------------------------------------------------
-    def close_designs(self, discard_changes: bool = False, include_others: bool = False) -> list[str]:
-        """Close the Designers these tools started (all of them with include_others). Refuses, closing
-        nothing, if one has unsaved changes, unless discard_changes. Stops emulation first.
-        Returns the windows closed."""
-        wins = [w for w in _designer_windows() if include_others or self._mine(w)]
+    def close_designs(self, discard_changes: bool = False, include_others: bool = False,
+                      pids: list[int] | None = None) -> list[str]:
+        """Close the Designers these tools started (all of them with include_others; only these pids with
+        pids). Refuses, closing nothing, if one has unsaved changes, unless discard_changes. Stops emulation
+        first. Returns the windows closed."""
+        wins = [w for w in _designer_windows() if (include_others or self._mine(w))
+                and (pids is None or w.process_id() in pids)]
         dirty = [w.window_text() for w in wins if _title_unsaved(w.window_text())]
         if dirty and not discard_changes:
             raise AppError("Not closing Designer: unsaved changes in " + "; ".join(dirty) +
@@ -266,7 +302,7 @@ class Designer:
                     self._win, self._mine_pid = w, w.process_id()
                     time.sleep(2)  # let the schematic finish loading
                     return {"opened": p, "designer": inst.version, "closed": closed, "dialogs": self.dialogs(),
-                            "title": w.window_text()}
+                            "title": w.window_text(), "pid": w.process_id()}
             time.sleep(1)
         raise AppError(f"Designer did not show {want!r} within {timeout:.0f} s")
 
