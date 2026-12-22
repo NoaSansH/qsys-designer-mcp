@@ -165,6 +165,20 @@ def test_walls_switches_and_devices_in_the_bench():
 
 
 @pytest.mark.skipif(not HAVE_LUA, reason="no Lua interpreter")
+def test_pressing_the_active_mode_puts_its_walls_back():
+    c = roomlogic.component(ROOMS3)
+    steps = [{"set": {"control": "Mode_All", "value": 1}},
+             {"set": {"control": "Wall_Mur_2_3", "value": 0}},                                     # wall closed by hand
+             {"expect": {"component": "ROUTE", "control": "input_2_output_3_mute", "value": True}},
+             {"set": {"control": "Mode_All", "value": 1}},                                         # pressed again
+             {"expect": {"control": "Wall_Mur_2_3", "value": True}},
+             {"expect": {"component": "ROUTE", "control": "input_1_output_3_mute", "value": False}},
+             {"expect": {"control": "Mode_All", "value": True}}]
+    r = luatest.run(c["text_controller"]["lua"], c["text_controller"]["controls"], steps)
+    assert r["ok"], r
+
+
+@pytest.mark.skipif(not HAVE_LUA, reason="no Lua interpreter")
 def test_binary_device_commands(tmp_path):
     """Samsung MDC and VISCA frames, byte for byte (checksum, preset number)."""
     import subprocess

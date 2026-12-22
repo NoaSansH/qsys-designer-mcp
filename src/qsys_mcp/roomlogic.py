@@ -450,6 +450,7 @@ for _, d in ipairs(REGLAGES.devices or {}) do
         if not d.ready and not d.connecting then d.connecting = true; d.sock:Connect(d.host, d.port) end end, 5) end
     end
   end
+  devState(d, REGLAGES.texts.offline)                  -- until it answers
   devices[#devices + 1] = d
 end
 
@@ -536,7 +537,12 @@ end
 -----------------------------------------------------------------------------------------------
 for _, m in ipairs(REGLAGES.modes) do
   Controls[m.button].EventHandler = function()
-    if current == m.name then refresh() else setMode(m.name) end
+    if current ~= m.name then setMode(m.name) return end
+    if m.walls then                                   -- pressed again: back to the mode's walls
+      for i, open in ipairs(m.walls) do walls[i] = open end
+      applyWalls()
+    end
+    refresh()
   end
 end
 

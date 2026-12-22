@@ -46,6 +46,13 @@ def test_the_logic_of_every_brief_passes_its_self_test(brief):
     assert r["ok"], r.get("failures") or r.get("error")
 
 
+@pytest.mark.parametrize("brief", BRIEFS, ids=lambda b: b["type"] + "-" + str(b.get("name", b.get("lang", ""))))
+def test_a_usb_speakerphone_comes_with_its_usb_bridge(brief):
+    spec = templates.expand(roombrief.build(brief)["spec"])
+    if any("Speakerphone" in str(c.get("inventory", "")) for c in spec["components"]):
+        assert spec.get("core", {}).get("usb_bridge", {}).get("USBSlotType") == "Speakerphone", spec.get("core")
+
+
 def test_meeting_room_syncs_teams_mute():
     _, prepared, _ = _prepared({"type": "meeting"})
     comps = {c["name"]: c for c in prepared["components"]}

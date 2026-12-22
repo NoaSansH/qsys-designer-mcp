@@ -8,6 +8,8 @@
 - **Assisted EQ** (tool set `measure`, `pip install qsys-designer-mcp[measure]`): sweep and deconvolution, 1/6-octave smoothing (finer under 300 Hz), multi-position power average with outliers flagged, a target (flat or tilted), peaking filters fitted within guard rails, written into the zone's parametric EQ over QRC with the previous values kept for `eq_revert`; levels start at -40 dBFS and never exceed -10 dBFS, clipped or noisy takes are refused; a page follows the session on a phone. Curves from Smaart, REW or a phone app can be added instead.
 - **`site_check`**: on the real Core, Flex outputs enabled, every I/O meter listened to (silent, ok, hot, clipping), every mode pressed and read back.
 - **`crestron_plan`**: the QscQsys modules and joins for a design, as JSON or Markdown; `room_logic` `"crestron": true` opens its blocks to QRC.
+- Two Claude sessions on the same PC no longer close each other's Designer windows: each Designer the tools launch is remembered with the server that launched it, and only taken over once that server has stopped.
+- Fixed after the trial in Designer 10.5: the training room missed its USB speakerphone bridge; pressing the active mode of a divisible room again now puts its walls back; the paging room's default levels were too low at the speakers (-47 dBFS); a device's status reads "hors ligne" until it answers.
 - `audit_design` no longer takes the `feedback_breaker` block (a wiring-loop breaker) for feedback control.
 
 ## 0.9.0 (2026-12-21)

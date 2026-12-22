@@ -165,6 +165,7 @@ def _training(brief: dict, words: dict):
     spec["wires"] = base["wires"]
     spec["signals"] = base.get("signals", [])
     spec["zones"] = base.get("zones", {})
+    spec["core"] = {**base.get("core", {}), **spec.get("core", {})}       # the USB speakerphone bridge
     logic["devices"] = [{**cam, "on_in": ["Meeting"]}]
     logic["camera_follow"] = {"mics": [{"gate": {"block": "AMX", "control": f"channel_{i}_open"},
                                         "shot": {"device": cam["name"], "preset": i}} for i in range(1, n + 1)],
@@ -261,7 +262,7 @@ def _paging(brief: dict, words: dict):
     comps = [{"name": "FLEX_IN", "inventory": "Flex In", "zone": "SOURCES", "label": "Inputs", "note": "Music and paging mic."},
              {"name": "MUSIC_VOL", "class": "gain", "zone": "SOURCES", "label": "Music level",
               "properties": {"multi_channel_type": 1, "multi_channel_count": 1, "max_gain": 0, "min_gain": -100},
-              "values": {"gain": -12}},
+              "values": {"gain": -6}},
              {"name": "PAGE_MIC", "class": "gain", "zone": "PAGING", "label": "Page mic",
               "properties": {"multi_channel_type": 1, "multi_channel_count": 1, "max_gain": 0, "min_gain": -100},
               "values": {"gain": 0, "mute": True}, "note": "Closed until the Page button\nis held."},
@@ -281,7 +282,7 @@ def _paging(brief: dict, words: dict):
         p = f"Z{k}_"
         comps += [{"name": p + "VOL", "class": "gain", "zone": "ZONES", "label": f"{z['name']} volume",
                    "properties": {"multi_channel_type": 1, "multi_channel_count": 1, "max_gain": 0, "min_gain": -100},
-                   "values": {"gain": -15}},
+                   "values": {"gain": -10}},
                   {"name": p + "LIM", "class": "limiter_peak", "zone": "ZONES", "label": f"{z['name']} limiter",
                    "properties": {"multi_channel_type": 1, "multi_channel_count": 1, "b_has_sidechain": False},
                    "values": {"threshold_level": -3}}]
@@ -289,13 +290,13 @@ def _paging(brief: dict, words: dict):
         for j, ch in enumerate(z["speakers"]):
             wires.append([f"{p}LIM.out.1", f"SPK.in.{ch}", f"Spk {z['name']}" if j == 0 else None])
             flex_out[f"channel_{ch}_flex_output_enable"] = True
-        volumes.append({"name": z["name"], "block": p + "VOL", "min": -40, "max": 0, "default": -15, "step": 2})
+        volumes.append({"name": z["name"], "block": p + "VOL", "min": -40, "max": 0, "default": -10, "step": 2})
         switches.append({"name": f"{page_word} {z['name']}", "block": "ZONES", "control": f"input_1_output_{k}_mute",
                          "on": False, "off": True})
     wires = [w if w[2] else w[:2] for w in wires]
     switches.insert(0, {"name": page_word, "block": "PAGE_MIC", "control": "mute", "on": False, "off": True, "momentary": True})
     volumes.append({"name": words["music"], "block": "MUSIC_VOL", "min": -40, "max": 0,
-                    "default": -12, "step": 2})
+                    "default": -6, "step": 2})
     comps.append({"name": "SPK", "inventory": "Flex Out", "zone": "ZONES", "label": "Speakers", "values": flex_out,
                   "note": "Set Max Level to the amps."})
     logic = {"volumes": volumes, "switches": switches,

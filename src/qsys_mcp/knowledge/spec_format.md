@@ -245,7 +245,7 @@ A room's control logic is one Text Controller that `make_room_logic` generates, 
   "start_mode": "Off", "idle_mode": "Off"}}
 ```
 
-- A mode recalls its `snapshot` (a Snapshot Controller's `load_N`), then applies `set`, the mic mute, the volumes' mutes and its source. Pressing the active mode changes nothing.
+- A mode recalls its `snapshot` (a Snapshot Controller's `load_N`), then applies `set`, the mic mute, the volumes' mutes and its source. Pressing the active mode again changes nothing, except that a mode with `walls` puts its walls back.
 - `idle_mode`: while in it, mics and volumes stay muted whatever presses them (panel, QRC, another script), and entering it puts each volume back to its `default`.
 - `mic_mute.hid`: a USB HID Conferencing block; Teams/Zoom mute and the room mute follow each other.
 - Optional per volume: `gain_control`, `mute_control` (default `gain`, `mute`); `sources.control` defaults to `select`; `mic_mute.control` to `mute`.

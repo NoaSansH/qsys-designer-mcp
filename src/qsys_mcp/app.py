@@ -37,20 +37,37 @@ class AppError(RuntimeError):
     pass
 
 
-def _load_launched() -> set[int]:
+def _load_launched() -> dict[int, int]:
+    """{Designer pid: pid of the MCP server that launched it}. Several servers (one per Claude session) share
+    the file; a list from an earlier version has no owner."""
     try:
         with open(LAUNCHED_FILE, encoding="utf-8") as f:
-            return {int(p) for p in json.load(f)}
-    except (OSError, ValueError, TypeError):
-        return set()
+            raw = json.load(f)
+        if isinstance(raw, list):
+            return {int(p): 0 for p in raw}
+        return {int(p): int(o) for p, o in raw.items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
 
 
-def _save_launched(pids: set[int]) -> None:
+def _save_launched(owners: dict[int, int]) -> None:
     try:
         with open(LAUNCHED_FILE, "w", encoding="utf-8") as f:
-            json.dump(sorted(pids), f)
+            json.dump({str(p): o for p, o in sorted(owners.items())}, f)
     except OSError:
         pass
+
+
+def _owner_gone(owner: int) -> bool:
+    """The server that launched a Designer has stopped: its windows can be taken over (after a restart)."""
+    if owner == os.getpid():
+        return False
+    if owner == 0:
+        return True
+    try:
+        return not _process_alive(owner)
+    except Exception:          # can't tell: leave it to its owner
+        return False
 
 
 # ---- windows / processes -------------------------------------------------------------
@@ -97,7 +114,8 @@ class Designer:
     def __init__(self) -> None:
         self._win = None
         self._mine_pid: int | None = None     # set while self._win is a window the tools opened
-        self._launched: set[int] = _load_launched()
+        # the Designers this server launched, or whose launcher has stopped; never another live session's
+        self._launched: set[int] = {p for p, o in _load_launched().items() if _owner_gone(o) or o == os.getpid()}
 
     # ---- whose windows ---------------------------------------------------------------
     def _mine(self, w) -> bool:
@@ -105,12 +123,18 @@ class Designer:
 
     def _remember(self, pid: int) -> None:
         live = {w.process_id() for w in _designer_windows()}
+        owners = {p: o for p, o in _load_launched().items() if p in live}       # other sessions' entries kept
+        owners.update({p: os.getpid() for p in self._launched if p in live})
+        owners[pid] = os.getpid()
         self._launched = {p for p in self._launched if p in live} | {pid}
-        _save_launched(self._launched)
+        _save_launched(owners)
 
     def _forget(self, pids) -> None:
         self._launched -= set(pids)
-        _save_launched(self._launched)
+        owners = _load_launched()
+        for p in pids:
+            owners.pop(p, None)
+        _save_launched(owners)
 
     # ---- state ---------------------------------------------------------------------
     def instances(self) -> list[dict]:
