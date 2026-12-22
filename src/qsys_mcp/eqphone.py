@@ -266,8 +266,11 @@ $("plan").addEventListener("click",(e)=>{
   const i=spk.findIndex(s=>Math.hypot(s.x_m-x,s.y_m-y)<0.6);
   if(i>=0)spk.splice(i,1);else spk.push({x_m:Math.round(x*10)/10,y_m:Math.round(y*10)/10});draw();
 });
-for(const id of ["w","d"])$(id).addEventListener("input",()=>draw());
-function openSetup(){editing=true;placing=false;const [w,d]=S.size||["",""];$("w").value=w;$("d").value=d;$("n").value=S.count||6;
+// points: enough to see what all seats share, few enough to be quick (small room 3, big room 8)
+const autoN=()=>{const a=(+$("w").value||0)*(+$("d").value||0);return a<30?3:a<80?4:a<200?6:8;};
+let nTouched=false;$("n").addEventListener("input",()=>{nTouched=true;});
+for(const id of ["w","d"])$(id).addEventListener("input",()=>{if(!nTouched)$("n").value=autoN();draw();});
+function openSetup(){editing=true;placing=false;const [w,d]=S.size||["",""];$("w").value=w;$("d").value=d;$("n").value=S.size?(S.count||6):3;nTouched=!!S.size;
   spk=(S.speakers||[]).map(s=>({...s}));draw();msg("Taille de la salle vue du fond, l'écran devant. Pose les enceintes si tu veux : les points restent à 1,5 m d'elles.");}
 $("room").addEventListener("click",openSetup);
 $("spkmode").addEventListener("click",()=>{placing=!placing;draw();});
