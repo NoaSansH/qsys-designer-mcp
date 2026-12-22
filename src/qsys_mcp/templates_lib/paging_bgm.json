@@ -80,9 +80,10 @@
    },
    "values": {
     "threshold_level": -40,
-    "depth": 20
+    "depth": 20,
+    "priority_gain": -100
    },
-   "note": "Music down 20 dB\nwhile the page speaks."
+   "note": "Music down 20 dB\nwhile the page speaks.\nPriority Gain -100: the page\ngoes only through PAGE_ROUTE."
   },
   {
    "name": "PAGE_ROUTE",

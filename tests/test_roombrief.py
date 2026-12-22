@@ -137,3 +137,16 @@ def test_dante_meeting_names_its_reference_and_a_call_wakes_the_room():
     assert out["spec"]["roles"] == {"aec_reference": "REF.in.1", "mics": ["MIC"]}
     logic = next(c for c in out["spec"]["components"] if "room_logic" in c)["room_logic"]
     assert logic["mic_mute"]["wake_mode"] == "Meeting"
+
+
+def test_a_page_reaches_only_the_chosen_zones():
+    """A Priority Ducker mixes its Priority input into its outputs: muted there, the page only goes through
+    the zone matrix (else it reaches every zone with the music)."""
+    import json
+    import os
+    from qsys_mcp import roombrief, templates
+    spec = roombrief.build({"type": "paging", "zones": [{"name": "Hall"}, {"name": "Bar"}]})["spec"]
+    tpl = json.load(open(os.path.join(os.path.dirname(templates.__file__), "templates_lib", "paging_bgm.json"), encoding="utf-8"))
+    for comps in (spec["components"], tpl["components"]):
+        duck = next(c for c in comps if c.get("class") == "priority_ducker")
+        assert duck["values"]["priority_gain"] == -100
