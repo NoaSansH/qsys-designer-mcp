@@ -70,9 +70,10 @@ class EqCore:
     host = "10.0.0.2"
 
     def __init__(self, bands=4):
-        self.v = {}
-        for i in range(1, bands + 1):
-            self.v.update({f"frequency_{i}": 1000.0 * i, f"gain_{i}": 1.5, f"bandwidth_{i}": 1.0, f"bypass_{i}": False})
+        self.v, self.writes = {}, []
+        for i in range(1, bands + 1):                 # bands 1-2: a preset that is on; 3-4: free
+            self.v.update({f"frequency_{i}": 1000.0 * i, f"gain_{i}": 1.5 if i <= 2 else 0.0,
+                           f"bandwidth_{i}": 1.0, f"bypass_{i}": i > 2})
         self.v.update({"bypass": False, "master_gain": 0.0})
 
     async def controls(self, comp):
@@ -82,21 +83,28 @@ class EqCore:
         return {"Controls": [{"Name": k, "Value": self.v[k]} for k in names]}
 
     async def set_many(self, comp, rows):
+        self.writes.append([r["Name"] for r in rows])
         for r in rows:
             self.v[r["Name"]] = r["Value"]
 
 
-def test_apply_writes_the_bands_and_revert_puts_them_back():
+def test_apply_uses_the_free_bands_keeps_the_preset_and_revert_puts_it_back():
     import asyncio
-    core, session = EqCore(), {}
-    filters = [{"frequency": 125.0, "gain": -6.0, "q": 4.3, "bandwidth": 0.33}]
-    out = asyncio.run(measure.eq_apply(core, "EQ_ZONE", filters, session))
-    assert out["bands"] == 4 and not out["read_back_differs"]
-    assert core.v["frequency_1"] == 125.0 and core.v["bandwidth_1"] == 0.33 and core.v["bypass_1"] is False
-    assert core.v["bypass_2"] is True and core.v["gain_2"] == 0.0
-    asyncio.run(measure.eq_apply(core, "EQ_ZONE", filters, session))          # a second try keeps the first 'before'
+    core, session, saved = EqCore(), {}, []
+    filters = [{"frequency": 125.0, "gain": -6.0, "q": 4.3, "bandwidth": 0.33},
+               {"frequency": 2500.0, "gain": -2.0, "q": 1.0, "bandwidth": 1.39},
+               {"frequency": 800.0, "gain": -1.0, "q": 1.0, "bandwidth": 1.39}]
+    out = asyncio.run(measure.eq_apply(core, "EQ_ZONE", filters, session,
+                                       save=lambda s: saved.append((dict(s["before"]), len(core.writes)))))
+    assert saved and saved[0][1] == 0 and "EQ_ZONE" in saved[0][0]        # kept on disk before any write
+    assert out["bands"] == [3, 4] and not out["read_back_differs"] and "only 2 free bands" in out["notes"][0]
+    assert core.v["gain_1"] == 1.5 and core.v["frequency_2"] == 2000.0         # the preset untouched
+    assert core.v["frequency_3"] == 125.0 and core.v["bandwidth_3"] == 0.33 and core.v["bypass_3"] is False
+    assert core.v["frequency_4"] == 2500.0                                     # the smallest (800 Hz) left out
+    asyncio.run(measure.eq_apply(core, "EQ_ZONE", filters[:1], session))      # again: same bands, old one cleared
+    assert core.v["bypass_4"] is True and core.v["gain_1"] == 1.5
     asyncio.run(measure.eq_revert(core, "EQ_ZONE", session))
-    assert core.v["frequency_1"] == 1000.0 and core.v["gain_2"] == 1.5 and core.v["bypass_2"] is False
+    assert core.v["frequency_3"] == 3000.0 and core.v["bypass_3"] is True and core.v["gain_1"] == 1.5
 
 
 def test_eq_values_refuses_more_filters_than_bands():
@@ -149,3 +157,65 @@ def test_grid_keeps_away_from_the_speakers():
     pts = measure.grid(10, 8, 6, speakers=spk)
     assert all(math.hypot(p["x_m"] - s["x_m"], p["y_m"] - s["y_m"]) >= 1.49 for p in pts for s in spk)
     assert all(0 < p["x_m"] < 10 and 0 < p["y_m"] < 8 for p in pts)
+
+
+def _wav(tmp_path, x, fs=48000, name="r.wav"):
+    import wave
+    f = tmp_path / name
+    with wave.open(str(f), "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(fs)
+        w.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
+    return str(f)
+
+
+def _phone_take(level=-30, seconds=4.0, peaks=((125, 8, 4),), gain=6.0, noise=1e-4, early=30000):
+    sw, _ = measure.sweep(seconds, level_db=level)
+    heard = room(measure.train(sw, 3), list(peaks)) * gain
+    rng = np.random.default_rng(3)
+    x = np.concatenate([np.zeros(early), heard])
+    return x + rng.normal(0, noise, len(x))
+
+
+def test_a_recording_without_the_sweeps_is_refused(tmp_path):
+    rng = np.random.default_rng(4)
+    for x in (rng.normal(0, 0.01, 48000 * 30), np.zeros(48000 * 30),
+              np.sin(2 * np.pi * 50 * np.arange(48000 * 30) / 48000) * 0.05 + rng.normal(0, 0.01, 48000 * 30)):
+        out = measure.from_recording(_wav(tmp_path, x), -30, 4.0, 3)
+        assert out["problem"] and "curve" not in out, out["quality"]
+
+
+def test_takes_must_be_where_they_were_played(tmp_path):
+    x = _phone_take()
+    cut = x[:len(x) - int(48000 * 9)]                       # stopped before the last sweep
+    assert measure.from_recording(_wav(tmp_path, cut), -30, 4.0, 3)["problem"]
+    late = x[int(48000 * 3.4):]                             # recording started with the first sweep
+    assert "silence" in measure.from_recording(_wav(tmp_path, late), -30, 4.0, 3)["problem"]
+
+
+def test_a_click_at_the_start_neither_clips_nor_hides_the_noise(tmp_path):
+    x = _phone_take()
+    x[4800:4990] = 1.0                                      # the tap that starts the recording
+    out = measure.from_recording(_wav(tmp_path, x), -30, 4.0, 3)
+    assert out["problem"] is None and not out["quality"]["clipped"] and out["quality"]["snr_db"] > 30
+
+
+def test_a_phone_changing_its_gain_between_takes_is_refused(tmp_path):
+    x = _phone_take()
+    start = 30000 + int(48000 * (3 + 4 + 1.0))             # from the gap before the second sweep
+    x[start:] *= 10 ** (-3 / 20)                            # the phone's automatic gain: -3 dB
+    assert "differ" in measure.from_recording(_wav(tmp_path, x), -30, 4.0, 3)["problem"]
+    y = _phone_take()                                       # a second of noise during a sweep: the sweep copes
+    s2 = 30000 + int(48000 * 10)
+    y[s2:s2 + 48000] += np.random.default_rng(5).normal(0, 0.05, 48000)
+    assert measure.from_recording(_wav(tmp_path, y, name="y.wav"), -30, 4.0, 3)["problem"] is None
+
+
+def test_fit_rejects_bad_input_and_never_stacks_cuts_past_the_limit():
+    c, _ = curve_at([(150, 20, 6)])
+    fit = measure.fit(c, n_bands=6, max_cut=-12)
+    total = sum(measure.peaking_db(np.array(c["freqs"]), x["frequency"], x["gain"], x["q"]) for x in fit["filters"])
+    assert total.min() >= -12.1 and total.max() <= 3.05
+    with pytest.raises(ValueError):
+        measure.fit({**c, "db": [float("nan")] * len(c["db"])})
+    with pytest.raises(ValueError):
+        measure.fit(c, low=9000, high=8000)
