@@ -24,10 +24,12 @@ FORMATS = {"1280x800": (1280, 800), "1920x1200": (1920, 1200), "1920x1080": (192
            "1024x600": (1024, 600), "800x480": (800, 480), "800x1280": (800, 1280)}
 WORDS = {"fr": {"modes": "MODES", "volume": "VOLUME", "mic": "MICROS COUPÉS", "mic_on": "Micros", "sources": "SOURCES",
                 "mute": "MUET", "home": "Accueil", "audio": "Audio",
-                "walls": "CLOISONS", "switches": "COMMANDES", "devices": "ÉQUIPEMENTS", "more": "Commandes"},
+                "walls": "CLOISONS", "switches": "COMMANDES", "devices": "ÉQUIPEMENTS", "more": "Commandes",
+                "follow": "Suivi caméra"},
          "en": {"modes": "MODES", "volume": "VOLUME", "mic": "MICS MUTED", "mic_on": "Mics", "sources": "SOURCES",
                 "mute": "MUTE", "home": "Home", "audio": "Audio",
-                "walls": "WALLS", "switches": "CONTROLS", "devices": "EQUIPMENT", "more": "Controls"}}
+                "walls": "WALLS", "switches": "CONTROLS", "devices": "EQUIPMENT", "more": "Controls",
+                "follow": "Camera follow"}}
 MIN_TOUCH = 56            # px at 800 px of height: smaller buttons are hard to hit
 
 
@@ -73,7 +75,7 @@ def build(cfg: dict, component: str = "ROOM_CONTROL", name: str | None = None, t
     # title bar: room name, current mode (under the name on a portrait screen), link to the other page
     portrait = W < H
     on_home = s["volumes"][:2] if not portrait else []              # portrait: volumes get their own page
-    n_links = (len(s["volumes"]) > len(on_home)) + bool(s.get("switches") or s.get("partitions") or s.get("devices"))
+    n_links = (len(s["volumes"]) > len(on_home)) + bool(s.get("switches") or s.get("partitions") or s.get("devices") or s.get("camera_follow"))
     links_w = (round(150 * k) * n_links + gap) if n_links else 0
     row = round(44 * k)
     name_w = (W - 2 * m - links_w) if portrait else W // 2 - m
@@ -140,7 +142,8 @@ def build(cfg: dict, component: str = "ROOM_CONTROL", name: str | None = None, t
             break                                  # one row: more volumes than that belong on a mixer page
         pages.append({"name": w["audio"], "color": t["bg"], "elements": audio})
     sections = [(w["walls"], [(x["button"], x["name"]) for x in (s.get("partitions") or {}).get("walls", [])], None),
-                (w["switches"], [(x["button"], x["name"]) for x in s.get("switches", [])], None),
+                (w["switches"], [(x["button"], x["name"]) for x in s.get("switches", [])]
+                 + ([(s["camera_follow"]["button"], w["follow"])] if s.get("camera_follow") else []), None),
                 (w["devices"], [(x["power"], x["name"]) for x in s.get("devices", [])], [x["status"] for x in s.get("devices", [])])]
     sections = [x for x in sections if x[1]]
     if sections:

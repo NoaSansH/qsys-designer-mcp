@@ -28,7 +28,8 @@ SPEAKER_CLASSES = re.compile(r"^(io_card_(flex|line)_out|amplifier|io_card_.*_ou
 MIC_CLASSES = re.compile(r"^io_card_mic_line_in")
 AEC_CLASSES = re.compile(r"^acoustic_echo_canceler")
 BEFORE_AEC_OK = re.compile(r"^(equalizer|filter|high_pass|gain$|delay)")   # an HPF, a preamp trim: fine before an AEC
-FEEDBACK_CONTROL = re.compile(r"feedback|fbs|notch|equalizer|filter")
+# feedback_canceler_notch is Q-SYS's feedback controller; feedback_breaker is only a wiring-loop breaker
+FEEDBACK_CONTROL = re.compile(r"^(?!feedback_breaker)(feedback|.*(fbs|notch|equalizer|filter))")
 OFF_DB = -99.5
 NOMINAL = -20.0          # dBFS a source is assumed to deliver
 CLIP, HEADROOM, NOISE = 0.0, -6.0, -45.0

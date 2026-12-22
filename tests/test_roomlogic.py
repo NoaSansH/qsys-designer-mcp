@@ -180,3 +180,26 @@ print(hex(DRIVERS.samsung_mdc.power({id = 1}, true)), hex(DRIVERS.samsung_mdc.in
     out = subprocess.run([luatest.find_lua(), str(f)], capture_output=True, text=True, check=True).stdout.split()
     assert out[:4] == ["aa1101010114", "aa1401012137", "8101043f0202ff", "81010400 03ff".replace(" ", "")]
     assert out[4] == "*SCINPT0000000100000002" and out[5] == "true"
+
+
+@pytest.mark.skipif(not HAVE_LUA, reason="no Lua interpreter")
+def test_the_camera_follows_who_speaks():
+    from qsys_mcp import roombrief
+    logic = next(c for c in roombrief.build({"type": "training", "camera": {"host": "10.0.0.60"}})["spec"]["components"]
+                 if "room_logic" in c)["room_logic"]
+    c = roomlogic.component(logic)
+    cam = "10.0.0.60:5678"
+    steps = [{"set": {"control": "Mode_Meeting", "value": 1}}, {"advance": 0.1},
+             {"expect": {"connected": True, "to": cam}},
+             {"set": {"component": "AMX", "control": "channel_3_open", "value": True}},
+             {"advance": 1.0}, {"set": {"component": "AMX", "control": "channel_3_open", "value": False}},   # a cough
+             {"set": {"component": "AMX", "control": "channel_2_open", "value": True}},
+             {"advance": 1.6},
+             {"expect": {"control": "CameraFollow", "value": True}},
+             {"set": {"component": "AMX", "control": "channel_2_open", "value": False}},
+             {"advance": 5.1}]
+    r = luatest.run(c["text_controller"]["lua"], c["text_controller"]["controls"], steps)
+    assert r["ok"], r
+    import re
+    presets = re.findall(r"\\1\\4\?\\2\\(\d+)", r["sent"][cam])               # VISCA preset recalls, in order
+    assert presets == ["0", "0", "2", "0"], r["sent"][cam]     # wide at boot and on Meeting, mic 2 (not the cough on 3), wide again

@@ -873,6 +873,36 @@ async def compare_with_core(path: str, components: list[str] | None = None) -> d
     return await live.compare(qrc, designs.read(path), components)
 
 
+@tool(WRITES_FILE)
+def crestron_plan(out_path: str | None = None, config: dict | None = None, spec: dict | None = None,
+                  component: str = "ROOM_CONTROL", core_ip: str = "", core_id: str = "1",
+                  first_digital: int = 1, first_analog: int = 1) -> dict:
+    """The Crestron side of a room for the QscQsys modules (SIMPL Windows): one Qsys Generic Boolean Component
+    Control per room-logic button (modes, sources, mic mute, walls, switches, devices), one Qsys Fader per
+    volume, the Qsys Core module, a join plan for the panel, and the Script Access the blocks need. Give the
+    room logic config, or a spec holding one (component names it). The Crestron panel presses the same
+    buttons as the Q-SYS panel, so the room's rules stay in Q-SYS. out_path: also writes the plan as a
+    Markdown page (refuses an existing file). Put "crestron": true in the room_logic so deliver_design opens
+    the volume blocks to QRC."""
+    from qsys_mcp import crestron
+    if config is None and spec:
+        found = [c for c in spec.get("components", []) if "room_logic" in c and (c.get("name") or "ROOM_CONTROL") == component]
+        if not found:
+            raise ValueError(f"no room_logic component named {component!r} in the spec")
+        config = found[0]["room_logic"]
+    if config is None:
+        raise ValueError("give config (a room logic) or spec")
+    p = crestron.plan(config, component, core_ip, core_id, first_digital, first_analog)
+    if out_path:
+        out_path = os.path.abspath(out_path)
+        if os.path.exists(out_path):
+            raise FileExistsError(f"{out_path} exists")
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(crestron.markdown(p, config.get("name", "")))
+        p["written"] = out_path
+    return p
+
+
 @tool(LIVE_WRITE)
 async def site_check(path: str, spec: dict | None = None, listen_seconds: float = 0, run_modes: bool = False) -> dict:
     """On site, against the real Core the qrc_* tools point at (qrc_connect first): what the emulator can't

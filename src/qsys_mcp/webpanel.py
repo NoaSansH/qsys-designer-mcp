@@ -35,13 +35,13 @@ WORDS = {
            "mic_idle": "Micros coupés, salle éteinte", "up": "Monter", "down": "Baisser",
            "connecting": "Connexion au Core…", "offline": "Core injoignable, nouvel essai…", "demo": "Démo (sans Core)",
            "auth": "Accès refusé : vérifiez le jeton (key=…)",
-           "walls": "Cloisons", "switches": "Commandes", "devices": "Équipements"},
+           "walls": "Cloisons", "switches": "Commandes", "devices": "Équipements", "follow": "Suivi caméra"},
     "en": {"modes": "Room mode", "sources": "Source", "volume": "Volume", "mute": "Mute", "muted": "Muted",
            "mic_muted": "Mics muted · tap to open", "mic_live": "Mics live · tap to mute",
            "mic_idle": "Mics muted, room off", "up": "Raise", "down": "Lower",
            "connecting": "Connecting to the Core…", "offline": "Core unreachable, retrying…", "demo": "Demo (no Core)",
            "auth": "Access denied: check the token (key=…)",
-           "walls": "Walls", "switches": "Controls", "devices": "Equipment"},
+           "walls": "Walls", "switches": "Controls", "devices": "Equipment", "follow": "Camera follow"},
 }
 
 
@@ -87,7 +87,8 @@ def page_config(cfg: dict, component: str = "ROOM_CONTROL", lang: str | None = N
     extras = [(words["walls"], [{"label": w["name"], "control": w["button"], "icon": "wall"}
                                 for w in (s.get("partitions") or {}).get("walls", [])]),
               (words["switches"], [{"label": x["name"], "control": x["button"], "icon": _icon(x["name"]),
-                                    "momentary": x["name"] in momentary} for x in s.get("switches", [])]),
+                                    "momentary": x["name"] in momentary} for x in s.get("switches", [])]
+               + ([{"label": words["follow"], "control": "CameraFollow", "icon": "dot"}] if s.get("camera_follow") else [])),
               (words["devices"], [{"label": d["name"], "control": d["power"], "status": d["status"], "icon": "power"}
                                   for d in s.get("devices", [])])]
     out["extras"] = [{"title": t, "items": items} for t, items in extras if items]

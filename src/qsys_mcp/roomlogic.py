@@ -28,6 +28,10 @@ Configuration (Python dict / JSON):
                   # movable walls: rooms joined by open walls hear the first room's source (an N x N mixer)
    "devices": [{"name": "Projecteur", "driver": "pjlink", "host": "192.168.1.50", "on_in": ["Talk"],
                 "inputs": {"Talk": "31"}}]}   # displays, projectors, cameras, switchers driven by the modes
+   "camera_follow": {"mics": [{"gate": {"block": "AMX", "control": "channel_1_open"},
+                               "shot": {"device": "Caméra", "preset": 1}}, ...],     # or {"snapshot": {"controller", "number"}}
+                     "home": {"device": "Caméra", "preset": 0}, "hold": 1.5, "release": 5}
+                  # the camera goes to the mic that speaks (after hold s), back home after release s of silence
   A mode may also give "walls": [true, false] (open / closed, in order). Drivers: pjlink (projectors),
   samsung_mdc, sony_bravia (displays), extron_sis (switchers: input = tie "N!"), visca (cameras over TCP:
   input = preset recall), raw ({"commands": {"on": "...", "off": "...", "inputs": {"HDMI1": "..."}}}).
@@ -135,6 +139,14 @@ def validate(cfg: dict) -> list[str]:
         for mn in list(d.get("on_in") or []) + list((d.get("inputs") or {}).keys()):
             if mn not in names:
                 problems.append(f"device {d.get('name')}: {mn!r} is not one of the modes {names}")
+    cf = cfg.get("camera_follow")
+    if cf is not None:
+        devs = {d.get("name") for d in cfg.get("devices", [])}
+        for x in [m.get("shot") for m in cf.get("mics") or []] + [cf.get("home")]:
+            if x and x.get("device") is not None and x["device"] not in devs:
+                problems.append(f"camera_follow: {x['device']!r} is not one of the devices")
+        if not cf.get("mics") or not all((m.get("gate") or {}).get("block") for m in cf["mics"]):
+            problems.append("camera_follow: give each mic its gate {block, control} (an automixer's channel_N_open)")
     for m in modes:
         if m.get("walls") is not None and (not part or len(m["walls"]) != len(part.get("walls") or [])):
             problems.append(f"mode {m.get('name')}: walls needs one true/false per wall of partitions")
@@ -168,6 +180,8 @@ def controls(cfg: dict) -> list[dict]:
                     "button_type": "momentary" if sw.get("momentary") else "toggle"})
     for w in (cfg.get("partitions") or {}).get("walls", []):
         out.append({"name": f"Wall_{ident(w['name'])}", "type": "button", "button_type": "toggle"})
+    if cfg.get("camera_follow"):
+        out.append({"name": "CameraFollow", "type": "button", "button_type": "toggle"})
     for d in cfg.get("devices", []):
         n = ident(d["name"])
         out += [{"name": f"Dev_{n}_Power", "type": "button", "button_type": "toggle"},
@@ -228,6 +242,11 @@ def settings(cfg: dict) -> dict:
                 if d.get(k) is not None:
                     e[k] = d[k]
             out["devices"].append(e)
+    if cfg.get("camera_follow"):
+        cf = cfg["camera_follow"]
+        out["camera_follow"] = {"button": "CameraFollow", "hold": float(cf.get("hold", 1.5)), "release": float(cf.get("release", 5)),
+                                "mics": [{"gate": dict(m["gate"]), "shot": m.get("shot")} for m in cf["mics"]],
+                                "home": cf.get("home")}
     if out["idle_mode"] is None:
         out.pop("idle_mode")
     out["texts"] = TEXTS.get(cfg.get("lang", "fr"), TEXTS["fr"])
@@ -434,6 +453,23 @@ for _, d in ipairs(REGLAGES.devices or {}) do
   devices[#devices + 1] = d
 end
 
+-- la caméra suit le micro qui parle
+local follow = REGLAGES.camera_follow
+local followOn, followGen, followAt = true, 0, nil
+local function shoot(x)
+  if not x then return end
+  if x.snapshot then block(x.snapshot.controller)["load_" .. x.snapshot.number]:Trigger()
+  elseif x.device then
+    for _, d in ipairs(devices) do if d.name == x.device then devInput(d, x.preset) end end
+  end
+end
+local function gateOpen(m) return block(m.gate.block)[m.gate.control].Boolean end
+local function anyGateOpen()
+  for _, m in ipairs(follow.mics) do if gateOpen(m) then return true end end
+  return false
+end
+local function goHome() followAt = nil; shoot(follow.home) end
+
 local function setMode(name)
   local m = modesByName[name]
   if not m then error("unknown mode " .. tostring(name)) end
@@ -460,6 +496,7 @@ local function setMode(name)
     if entering or d.on ~= on then devPower(d, on) end
     if on and d.inputs[name] ~= nil then devInput(d, d.inputs[name]) end
   end
+  if follow and entering then followGen = followGen + 1; goHome() end      -- after the camera is powered
   message(REGLAGES.texts.mode .. m.label)
   print("MODE -> " .. name)
   refresh()
@@ -482,6 +519,7 @@ refresh = function()
     for i, w in ipairs(REGLAGES.partitions.walls) do Controls[w.button].Boolean = walls[i] == true end
   end
   for _, d in ipairs(devices) do Controls[d.power].Boolean = d.on end
+  if follow then Controls[follow.button].Boolean = followOn end
   local s = REGLAGES.sources
   if s then
     local now = block(s.block)[s.control]
@@ -590,6 +628,24 @@ for _, d in ipairs(devices) do
   Controls[d.power].EventHandler = function(c) devPower(d, c.Boolean); refresh() end
 end
 
+if follow then
+  Controls[follow.button].EventHandler = function(c) followOn = c.Boolean; if not followOn then goHome() end; refresh() end
+  for i, m in ipairs(follow.mics) do
+    block(m.gate.block)[m.gate.control].EventHandler = function(c)
+      if idle() or not followOn then return end
+      followGen = followGen + 1
+      local g = followGen
+      if c.Boolean then                                     -- a mic opens: go to it if it is still open after hold
+        Timer.CallAfter(function()
+          if g == followGen and gateOpen(m) and followAt ~= i then followAt = i; shoot(m.shot) end
+        end, follow.hold)
+      elseif not anyGateOpen() then                         -- silence: back to the wide shot after release
+        Timer.CallAfter(function() if g == followGen and not anyGateOpen() then goHome() end end, follow.release)
+      end
+    end
+  end
+end
+
 setMode(REGLAGES.start_mode)
 message(REGLAGES.texts.ready)
 '''
@@ -636,6 +692,13 @@ def blocks_used(cfg: dict) -> dict[str, set[str]]:
         for w in part["walls"]:
             if w.get("sensor"):
                 out.setdefault(w["sensor"]["block"], set()).add(w["sensor"]["control"])
+    cf = cfg.get("camera_follow")
+    if cf:
+        for m in cf["mics"]:
+            out.setdefault(m["gate"]["block"], set()).add(m["gate"].get("control", "channel_1_open"))
+        for x in [m.get("shot") for m in cf["mics"]] + [cf.get("home")]:
+            if x and x.get("snapshot"):
+                out.setdefault(x["snapshot"]["controller"], set()).add(f"load_{x['snapshot']['number']}")
     for m in cfg["modes"]:
         for s in m.get("set", []):
             out.setdefault(s["block"], set()).add(s["control"])

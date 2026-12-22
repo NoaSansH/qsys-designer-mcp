@@ -14,6 +14,9 @@ is optional and adapts the room:
               Teams/Zoom mute follows the room's mic mute over USB HID)
   divisible   rooms ["Salle A", "Salle B", "Salle C"] (2 to 8 in a row, or count), inputs [1, 2, 3] (program
               source of each room), speakers [4, 5, 6], wall_names, sensors [{"block", "control"}] per wall
+  training    a meeting room with more mics and a camera that follows who speaks: mic_inputs [1, 2, 3, 4] (1 to 6,
+              AEC in the Core), speakers [5, 6], camera {"driver": "visca", "host": ...} (any devices driver;
+              preset N = mic N, preset 0 = the wide shot), teams
   paging      zones [{"name": "Hall", "speakers": [3]}, ...] (1 to 8), music 1, page_mic 2 (Flex inputs)
   auditorium  sources [{"label": "PC", "inputs": [1, 2]}, ...] (Flex inputs L, R; 1 to 6 sources),
               mics [5, 6] (Flex inputs of the speech mics, to the PA), zones [{"name": "Salle", "speakers": [1, 2]}]
@@ -28,15 +31,15 @@ import copy
 
 from qsys_mcp import roomlogic
 
-TYPES = ("meeting", "divisible", "auditorium", "paging")
+TYPES = ("meeting", "divisible", "auditorium", "paging", "training")
 MERGED = ("components", "wires", "signals", "graphics", "snapshot_banks", "named_controls", "ucis", "inventory")
 LABELS = {
     "fr": {"off": "Éteint", "meeting": "Réunion", "split": "Séparées", "joined": "Réunies", "talk": "Conférence",
            "film": "Projection", "mics": "Micros", "room": "Salle", "on": "Marche", "page": "Appel",
-           "music": "Musique", "wall": "Mur"},
+           "music": "Musique", "wall": "Mur", "camera": "Caméra", "follow": "Suivi caméra"},
     "en": {"off": "Off", "meeting": "Meeting", "split": "Separate", "joined": "Combined", "talk": "Presentation",
            "film": "Film", "mics": "Mics", "room": "Room", "on": "On", "page": "Page",
-           "music": "Music", "wall": "Wall"},
+           "music": "Music", "wall": "Wall", "camera": "Camera", "follow": "Camera follow"},
 }
 
 
@@ -48,7 +51,7 @@ def build(brief: dict) -> dict:
     lang = brief.get("lang", "fr")
     words = LABELS.get(lang, LABELS["fr"])
     name = brief.get("name") or words["room"]
-    spec, logic, summary, roles = {"meeting": _meeting, "divisible": _divisible, "auditorium": _auditorium, "paging": _paging}[kind](
+    spec, logic, summary, roles = {"meeting": _meeting, "divisible": _divisible, "auditorium": _auditorium, "paging": _paging, "training": _training}[kind](
         brief, words)
     logic = {"name": name, "lang": lang, **logic, **(brief.get("logic") or {})}
     problems = roomlogic.validate(logic)
@@ -129,6 +132,49 @@ def _meeting(brief: dict, words: dict):
 
 
 LETTERS = "ABCDEFGH"
+
+
+def _training(brief: dict, words: dict):
+    """The meeting room's audio (AEC per mic in the Core, automix, reference after the limiter) with 1 to 6 mics,
+    and a camera driven by the automixer: the mic that speaks gets its preset, silence brings the wide shot."""
+    from qsys_mcp import templates
+    mics = brief.get("mic_inputs", [1, 2, 3, 4])
+    spk = brief.get("speakers", [len(mics) + 1, len(mics) + 2])
+    if not 1 <= len(mics) <= 6:
+        raise ValueError("training: 1 to 6 mics")
+    _flex(mics, spk)
+    base = templates.expand({"include": [{"template": "conference_core_aec",
+                                          "params": {"MIC_1": mics[0], "MIC_2": mics[min(1, len(mics) - 1)],
+                                                     "SPK_L": spk[0], "SPK_R": spk[1]}}]})
+    n = len(mics)
+    for c in base["components"]:
+        if c["name"] == "AEC":
+            c["properties"]["channel_count"], c["label"] = n, f"AEC {n} ch"
+        if c["name"] == "AMX":
+            c["properties"]["n_channels"] = n
+            c["note"] = "Gain-sharing, after the AEC.\nchannel_N_open drives the camera."
+    base["wires"] = [w for w in base["wires"] if not (w[1].startswith("AEC.in.") and w[1] != "AEC.in.Reference")
+                     and not (w[0].startswith("AEC.out.") and w[1].startswith("AMX.in."))]
+    for i, ch in enumerate(mics, 1):
+        base["wires"] += [[f"FLEX_IN.out.{ch}", f"AEC.in.{i}", f"Mic {i}"], [f"AEC.out.{i}", f"AMX.in.{i}", f"Mic {i} AEC"]]
+    cam = {"name": brief.get("camera_name", words["camera"]),
+           **{"driver": "visca", "host": "192.168.1.60"}, **(brief.get("camera") or {})}
+    spec, logic, summary, roles = _meeting({**brief, "mics": "core", "mic_inputs": mics[:2], "speakers": spk}, words)
+    spec.pop("include")
+    spec["components"] = base["components"] + spec["components"]
+    spec["wires"] = base["wires"]
+    spec["signals"] = base.get("signals", [])
+    spec["zones"] = base.get("zones", {})
+    logic["devices"] = [{**cam, "on_in": ["Meeting"]}]
+    logic["camera_follow"] = {"mics": [{"gate": {"block": "AMX", "control": f"channel_{i}_open"},
+                                        "shot": {"device": cam["name"], "preset": i}} for i in range(1, n + 1)],
+                              "home": {"device": cam["name"], "preset": 0}, "hold": 1.5, "release": 5}
+    summary[0] = (f"training room: PC over the Core's USB speakerphone bridge, {n} mics on Flex inputs "
+                  f"{', '.join(map(str, mics))} (one AEC channel each), speakers on Flex outputs {spk[0]}/{spk[1]}")
+    summary.insert(2, f"camera {cam['name']!r} ({cam['driver']} at {cam['host']}): follows the automixer (mic N -> preset N "
+                      "after 1.5 s), wide shot (preset 0) after 5 s of silence; a CameraFollow button turns it off; "
+                      "store the presets on site")
+    return spec, logic, summary, roles
 
 
 def _divisible(brief: dict, words: dict):

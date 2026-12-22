@@ -9,6 +9,7 @@ BRIEFS = [
     {"type": "meeting", "mics": "dante", "teams": False, "panel": {"theme": "clair", "format": "1024x600"}},
     {"type": "divisible", "rooms": ["Rhône", "Saône"]},
     {"type": "divisible", "count": 4},
+    {"type": "training", "mic_inputs": [1, 2, 3], "camera": {"host": "10.0.0.60"}},
     {"type": "paging", "zones": [{"name": "Hall"}, {"name": "Bar"}, {"name": "Terrasse", "speakers": [5, 6]}]},
     {"type": "auditorium", "name": "Amphi", "sources": [{"label": "PC", "inputs": [1, 2]}], "mics": [3, 4], "zones": [{"name": "Salle", "speakers": [5, 6]},
                                                        {"name": "Retour", "speakers": [7, 8]}]},
