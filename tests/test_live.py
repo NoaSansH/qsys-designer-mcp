@@ -79,3 +79,36 @@ def test_a_bank_without_controller_cannot_be_pulled():
     with pytest.raises(ValueError, match="no Snapshot Controller"):
         asyncio.run(live.pull_snapshots(FakeCore(), d))
 
+
+
+class SiteCore(FakeCore):
+    def __init__(self):
+        super().__init__()
+        self.state.update({"SPK": {"channel_3_flex_output_enable": False, "channel_3_meter": -80.0},
+                           "FLEX_IN": {"channel_1_meter": -2.0, "channel_2_meter": -30.0},
+                           "LOGIC": {"Mode_Off": False, "Mode_On": False}})
+
+    async def status(self):
+        return {"DesignName": "room", "DesignCode": "abc", "Platform": "Core 110f", "State": "Active"}
+
+    async def set(self, comp, name, value):
+        if comp == "LOGIC":                    # the room logic: one mode button lit at a time
+            for k in self.state["LOGIC"]:
+                self.state["LOGIC"][k] = k == name
+            return
+        await super().set(comp, name, value)
+
+
+def test_site_check_finds_what_only_the_real_core_shows():
+    design = {"path": r"C:\x\room.qsys", "components": [
+        {"name": "SPK", "inventory": "Flex Out", "values": {"channel_3_flex_output_enable": {"value": 1}}},
+        {"name": "FLEX_IN", "inventory": "Flex In", "values": {}},
+        {"name": "VOL", "class": "gain", "values": {"gain": {"value": -10}}}]}
+    logics = [("LOGIC", {"modes": [{"name": "Off"}, {"name": "On"}]})]
+    out = asyncio.run(live.site_check(SiteCore(), design, listen_seconds=0.3, run_modes=True, logics=logics))
+    what = " | ".join(f["what"] for f in out["findings"])
+    assert out["verdict"] == "to fix"
+    assert "SPK.channel_3_flex_output_enable is 0" in what                       # an output left disabled
+    assert "FLEX_IN.channel_1_meter reaches -2.0 dB (hot)" in what
+    assert "no signal during the listen" in what and "SPK.channel_3_meter" in what
+    assert out["modes"]["checked"] == 2 and not out["modes"]["failed"]

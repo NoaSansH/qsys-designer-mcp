@@ -874,6 +874,32 @@ async def compare_with_core(path: str, components: list[str] | None = None) -> d
 
 
 @tool(LIVE_WRITE)
+async def site_check(path: str, spec: dict | None = None, listen_seconds: float = 0, run_modes: bool = False) -> dict:
+    """On site, against the real Core the qrc_* tools point at (qrc_connect first): what the emulator can't
+    show. The Core runs this design and is Active; the I/O hardware settings (Flex outputs enabled, phantom,
+    preamp gains) are the file's; with listen_seconds, every meter of the I/O blocks is watched that long
+    (have someone speak in each mic and play each source meanwhile) and reported silent / ok / hot /
+    clipping; with run_modes, every room-logic mode is pressed and what it sets is read back on the Core
+    (this changes the live room, so it needs qrc_connect(..., allow_changes=True), which the user must have
+    asked for). spec: the spec the design was built from, for the room logic's expected states; without it
+    only the mode buttons are checked. Returns findings and a verdict."""
+    from qsys_mcp import live
+    design = designs.read(path)
+    logics = []
+    if run_modes:
+        _check_write()
+        if spec:
+            logics = [(c.get("name") or "ROOM_CONTROL", c["room_logic"]) for c in spec.get("components", []) if "room_logic" in c]
+        else:
+            for c in design["components"]:
+                tc = c.get("text_controller") or {}
+                modes = [x["name"] for x in tc.get("controls", []) if str(x.get("name", "")).startswith("Mode_")]
+                if modes:
+                    logics.append((c["name"], {"modes": [{"name": m[5:]} for m in modes]}))
+    return await live.site_check(qrc, design, listen_seconds, run_modes, logics)
+
+
+@tool(LIVE_WRITE)
 async def pull_core_snapshots(path: str, banks: list[str] | None = None, numbers: list[int] | None = None,
                               out_path: str | None = None, discard_changes: bool = False) -> dict:
     """Bring snapshots made on site (camera positions, levels) back from the Core the qrc_* tools point
