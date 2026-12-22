@@ -8,6 +8,8 @@ BRIEFS = [
     {"type": "meeting", "name": "Salle Léman"},
     {"type": "meeting", "mics": "dante", "teams": False, "panel": {"theme": "clair", "format": "1024x600"}},
     {"type": "divisible", "rooms": ["Rhône", "Saône"]},
+    {"type": "divisible", "count": 4},
+    {"type": "paging", "zones": [{"name": "Hall"}, {"name": "Bar"}, {"name": "Terrasse", "speakers": [5, 6]}]},
     {"type": "auditorium", "name": "Amphi", "sources": [{"label": "PC", "inputs": [1, 2]}], "mics": [3, 4], "zones": [{"name": "Salle", "speakers": [5, 6]},
                                                        {"name": "Retour", "speakers": [7, 8]}]},
     {"type": "auditorium", "lang": "en", "sources": [{"label": "PC", "inputs": [1]}], "mics": [],
@@ -52,8 +54,9 @@ def test_meeting_room_syncs_teams_mute():
 
 def test_divisible_modes_drive_the_routing():
     logic = next(c for c in roombrief.build({"type": "divisible"})["spec"]["components"] if "room_logic" in c)["room_logic"]
-    combined = next(m for m in logic["modes"] if m["name"] == "Combined")
-    assert {"block": "ROUTE", "control": "input_1_output_2_mute", "value": False} in combined["set"]
+    states, _ = roomlogic.mode_states(logic)
+    assert states["mode Combined"]["ROUTE.input_1_output_2_mute"] is False
+    assert states["mode Separate"]["ROUTE.input_1_output_2_mute"] is True
 
 
 def test_auditorium_wires_sources_mics_and_zones():
@@ -96,10 +99,29 @@ def test_auditorium_mics_only_in_the_main_zone_and_closed_for_a_film():
 
 
 def test_divisible_combined_never_sums_two_programs():
-    logic = next(c for c in roombrief.build({"type": "divisible"})["spec"]["components"] if "room_logic" in c)["room_logic"]
-    combined = {(x["control"]): x["value"] for x in next(m for m in logic["modes"] if m["name"] == "Combined")["set"]}
-    assert combined["input_1_output_2_mute"] is False and combined["input_2_output_2_mute"] is True
-    assert combined["input_2_output_1_mute"] is True
+    for n in (2, 3, 4):
+        logic = next(c for c in roombrief.build({"type": "divisible", "count": n})["spec"]["components"]
+                     if "room_logic" in c)["room_logic"]
+        states, _ = roomlogic.mode_states(logic)
+        for name, st in states.items():
+            for o in range(1, n + 1):           # each room hears exactly one source, in every mode
+                assert sum(not st[f"ROUTE.input_{i}_output_{o}_mute"] for i in range(1, n + 1)) == 1, (n, name, o)
+
+
+def test_three_room_divisible_and_paging_build_cleanly():
+    for brief in ({"type": "divisible", "rooms": ["Salle 1", "Salle 2", "Salle 3"],
+                   "sensors": [{"block": "GPIO", "control": "input_1"}]},
+                  {"type": "paging", "zones": [{"name": "Hall"}, {"name": "Cafétéria", "speakers": [4, 5]}, {"name": "Accueil"}]}):
+        out = roombrief.build(brief)
+        if brief["type"] == "divisible":
+            out["spec"]["components"].append({"name": "GPIO", "class": "gain"})   # stands in for the Core's GPIO
+        _, problems = designs.validate(out["spec"])
+        assert problems == [], (brief["type"], problems)
+    logic = next(c for c in out["spec"]["components"] if "room_logic" in c)["room_logic"]
+    names = [s["name"] for s in logic["switches"]]
+    assert names[0] == "Appel" and "Appel Cafétéria" in names
+    states, idle = roomlogic.mode_states(logic)
+    assert states["mode Off"]["PAGE_MIC.mute"] is True and states["mode Off"]["ZONES.input_1_output_2_mute"] is True
 
 
 def test_dante_meeting_names_its_reference_and_a_call_wakes_the_room():
