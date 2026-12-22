@@ -162,3 +162,16 @@ def test_never_falls_back_to_the_users_window(monkeypatch, launched):
     with pytest.raises(app.AppError, match="closed by someone else"):
         d.window()
     assert d.window() is users          # once reported, a later explicit call may look at what is open
+
+
+def test_menu_waits_until_designer_fills_it(monkeypatch):
+    """Seen in Designer 10.5: 'Emulate' not found just after the design opened; there a second later."""
+    calls = []
+    def menu(self, path):
+        calls.append(path)
+        if len(calls) < 3:
+            raise app.AppError(f"Menu item 'Emulate' not found in {path!r}")
+    monkeypatch.setattr(app.Designer, "menu", menu)
+    monkeypatch.setattr(app.time, "sleep", lambda s: None)
+    app.Designer().menu_when_ready("File->Emulate")
+    assert calls == ["File->Emulate"] * 3

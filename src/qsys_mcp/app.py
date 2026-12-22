@@ -321,15 +321,25 @@ class Designer:
         raise AppError(f"No open dialog has a {button!r} button; dialogs: {self.dialogs()}")
 
     # ---- emulation ----------------------------------------------------------------------
+    def menu_when_ready(self, path: str, tries: int = 5) -> None:
+        """menu(), retried: right after a design opens, its File menu isn't populated yet."""
+        for attempt in range(tries):
+            try:
+                return self.menu(path)
+            except AppError as e:
+                if attempt == tries - 1 or "not found" not in str(e):
+                    raise
+                time.sleep(2)
+
     def emulate(self) -> dict:
-        self.menu("File->Emulate")
+        self.menu_when_ready("File->Emulate")
         time.sleep(2)
         return {"mode": self._mode(self.window()), "dialogs": self.dialogs()}
 
     def send_to_core(self, seconds: float = 30) -> dict:
         """File > Save to Core & Run on the open design. Designer may then ask which Core, for a login (the
         user's to type) or to confirm replacing the running design: those dialogs are returned, not answered."""
-        self.menu("File->Save to Core & Run")
+        self.menu_when_ready("File->Save to Core & Run")
         return self._watch_connection(seconds)
 
     def load_from_core(self, seconds: float = 30) -> dict:
@@ -369,14 +379,7 @@ class Designer:
     def check_design(self) -> dict:
         """File > Check Design... and what its dialogs say. Problems are the lines that mention an
         error or a warning; the resources report (DSP, network streams, licences) comes back as is."""
-        for attempt in range(5):   # right after opening, the File menu isn't populated yet
-            try:
-                self.menu("File->Check Design...")
-                break
-            except AppError:
-                if attempt == 4:
-                    raise
-                time.sleep(2)
+        self.menu_when_ready("File->Check Design...")
         dialogs, deadline = [], time.time() + 60
         while time.time() < deadline:
             time.sleep(1)
