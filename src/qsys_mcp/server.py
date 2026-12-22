@@ -63,8 +63,8 @@ def _check_write() -> None:
 # Tool sets: QSYS_MCP_TOOLSETS="design,live" exposes only those (default: all). Fewer tools, better choices
 # by the model. design: learn, build, edit, read, check, document. designer: the Designer app, emulation,
 # calibration, snapshots, scenarios. lua: Lua checks and tests. live: qrc_* on the emulator or a Core.
-# core: a real Core (discovery, send/load, compare, pull snapshots).
-TOOLSETS = ("design", "designer", "lua", "live", "core")
+# core: a real Core (discovery, send/load, compare, pull snapshots). measure: assisted EQ (needs numpy).
+TOOLSETS = ("design", "designer", "lua", "live", "core", "measure")
 
 
 def _enabled_toolsets() -> set[str]:
@@ -1001,6 +1001,167 @@ def load_from_core(confirm: bool = False, wait: float = 60) -> dict:
     if not confirm:
         raise ValueError("Connecting Designer to a Core goes live: ask the user, then call again with confirm=True.")
     return designer.load_from_core(wait)
+
+
+# ---- Assisted EQ -----------------------------------------------------------------------------
+
+toolset("measure")
+
+EQ_DIR = os.path.join(os.path.expanduser("~"), "Documents", "Q-SYS EQ")
+PLAYS_SOUND = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+
+
+def _session(path: str) -> dict:
+    from qsys_mcp import measure
+    return measure.load(path)
+
+
+@tool(WRITES_FILE)
+def eq_session(zone: str, eq_component: str, width_m: float, depth_m: float, positions: int = 6,
+               speaker_low_hz: float = 60.0, folder: str | None = None) -> dict:
+    """Start an assisted EQ of one zone: the parametric EQ block that feeds its speakers (eq_component), the
+    zone's size and how many listening positions to measure (6 is a good default; 3 for a small room, 8-10
+    for a big one). Returns the session file and positions spread over the zone (metres from its front-left
+    corner, as seen from the back). Measure every position with eq_measure (or eq_add_curve), then eq_fit.
+    Big rooms: measure where people sit, never right in front of a speaker or against a wall."""
+    from qsys_mcp import measure
+    folder = folder or EQ_DIR
+    os.makedirs(folder, exist_ok=True)
+    path = measure.session_path(folder, zone)
+    if os.path.exists(path):
+        raise FileExistsError(f"{path} exists: carry on with it, or delete it to start over")
+    s = {"zone": zone, "eq_component": eq_component, "size_m": [width_m, depth_m], "speaker_low_hz": speaker_low_hz,
+         "positions": measure.grid(width_m, depth_m, positions), "curves": []}
+    measure.save(path, s)
+    return {"session": path, "positions": s["positions"],
+            "next": "put the mic at ear height (1.2 m seated) on each position in turn and call eq_measure"}
+
+
+@tool(READ_ONLY)
+def eq_audio_devices() -> list:
+    """This PC's sound devices (needs sounddevice): the output that feeds Q-SYS (USB audio bridge, Dante Via,
+    a sound card into a Flex input) and the measurement mic's input."""
+    from qsys_mcp import measure
+    return measure.devices()
+
+
+@tool(PLAYS_SOUND)
+def eq_measure(session: str, position: str, output_device: str | int | None = None,
+               input_device: str | int | None = None, level_dbfs: float = -40.0, seconds: float = 6.0,
+               calibration_file: str | None = None) -> dict:
+    """Play a sweep from this PC into Q-SYS and record the measurement mic at one position. PLAYS SOUND IN THE
+    ROOM: warn the people there. Start at -40 dBFS (the default) and raise by 6 dB while the result says
+    'too quiet', never above -10 dBFS; a clipped or noisy take is refused and not kept. The EQ being
+    measured should be flat or bypassed. calibration_file: the mic's (UMIK-style) calibration."""
+    from qsys_mcp import measure
+    if level_dbfs > -10:
+        raise ValueError("level_dbfs above -10 dBFS is refused: raise the amp or the Q-SYS gain instead")
+    s = _session(session)
+    sweep, inverse = measure.sweep(seconds, level_db=level_dbfs)
+    quiet = measure.play_record(sweep[:1] * 0, output_device, input_device, tail_s=1.0)
+    rec = measure.play_record(sweep, output_device, input_device)
+    q = measure.quality(rec, quiet)
+    if q["clipped"]:
+        return {"kept": False, **q, "advice": f"clipped: try again at {level_dbfs - 6:g} dBFS"}
+    if q.get("snr_db", 99) < 20:
+        return {"kept": False, **q, "advice": (f"too quiet: try again at {min(level_dbfs + 6, -10):g} dBFS"
+                                              if level_dbfs < -10 else "too quiet at the ceiling: raise the amp")}
+    curve = measure.calibrate(measure.response(measure.impulse(rec, inverse)),
+                              measure.load_calibration(calibration_file) if calibration_file else None)
+    s["curves"] = [c for c in s["curves"] if c.get("name") != position] + [{"name": position, **curve, **q}]
+    measure.save(session, s)
+    left = [p["name"] for p in s["positions"] if p["name"] not in {c["name"] for c in s["curves"]}]
+    return {"kept": True, **q, "measured": len(s["curves"]), "left": left}
+
+
+@tool(WRITES_FILE)
+def eq_add_curve(session: str, position: str, freqs: list[float], db: list[float]) -> dict:
+    """Add a position's response measured with something else (Smaart, REW, a phone app: frequencies in Hz
+    and levels in dB, any resolution), instead of eq_measure."""
+    import math as _m
+    from qsys_mcp import measure
+    if len(freqs) != len(db) or len(freqs) < 10:
+        raise ValueError("freqs and db: the same length, at least 10 points")
+    s = _session(session)
+    grid = measure.bands(24)
+    pts = sorted(zip(freqs, db))
+    lf = [_m.log(f) for f, _ in pts]
+    out = []
+    for g in grid:
+        x = _m.log(g)
+        if x <= lf[0]:
+            out.append(pts[0][1])
+        elif x >= lf[-1]:
+            out.append(pts[-1][1])
+        else:
+            i = next(k for k in range(1, len(lf)) if lf[k] >= x)
+            t = (x - lf[i - 1]) / (lf[i] - lf[i - 1])
+            out.append(pts[i - 1][1] + t * (pts[i][1] - pts[i - 1][1]))
+    s["curves"] = [c for c in s["curves"] if c.get("name") != position] + \
+        [{"name": position, "freqs": [round(g, 2) for g in grid], "db": [round(v, 2) for v in out]}]
+    measure.save(session, s)
+    return {"measured": len(s["curves"])}
+
+
+@tool(WRITES_FILE)
+def eq_fit(session: str, bands: int = 6, low_hz: float | None = None, high_hz: float = 12000.0,
+           slope_db_per_octave: float = 0.0, max_boost_db: float = 3.0, ignore_positions: list[str] | None = None) -> dict:
+    """Average the measured positions and compute the correction: peaking filters, cuts first, boost at most
+    max_boost_db, narrow filters only below 300 Hz, nothing above high_hz or below the speakers' low limit,
+    nothing where the positions disagree. slope: the target's tilt (0 flat, -1 for a warmer speech curve).
+    Positions far from the others are reported: check them (mic too close to a wall or a speaker) and leave
+    them out with ignore_positions. Saves the proposal in the session; eq_apply writes it to the Core."""
+    from qsys_mcp import measure
+    s = _session(session)
+    curves = [c for c in s["curves"] if c["name"] not in set(ignore_positions or [])]
+    if len(curves) < 2:
+        raise ValueError(f"{len(curves)} position(s) measured: at least 2, ideally 5 or more")
+    avg = measure.average(curves)
+    fit = measure.fit(avg, n_bands=bands, low=low_hz or s.get("speaker_low_hz", 60.0), high=high_hz,
+                      slope=slope_db_per_octave, spread=avg["spread_db"], max_boost=max_boost_db)
+    s["proposal"] = {**fit, "average": avg, "ignored": ignore_positions or []}
+    measure.save(session, s)
+    return {"filters": fit["filters"], "rms_error_db": [fit["rms_error_before_db"], fit["rms_error_after_db"]],
+            "positions": avg["positions"], "outliers": avg["outliers"], "eq_component": s["eq_component"]}
+
+
+@tool(LIVE_WRITE)
+async def eq_apply(session: str, component: str | None = None) -> dict:
+    """Write the eq_fit proposal into the zone's parametric EQ on the Core the qrc_* tools point at (a real
+    Core needs qrc_connect(..., allow_changes=True), which the user must have asked for). What the EQ held
+    before is kept in the session the first time, for eq_revert. Then measure one or two positions again
+    to check."""
+    from qsys_mcp import measure
+    _check_write()
+    s = _session(session)
+    if not s.get("proposal"):
+        raise ValueError("no proposal yet: call eq_fit first")
+    out = await measure.eq_apply(qrc, component or s["eq_component"], s["proposal"]["filters"], s)
+    measure.save(session, s)
+    return out
+
+
+@tool(LIVE_WRITE)
+async def eq_revert(session: str, component: str | None = None) -> dict:
+    """Put the zone's EQ back as it was before eq_apply (values kept in the session)."""
+    from qsys_mcp import measure
+    _check_write()
+    s = _session(session)
+    out = await measure.eq_revert(qrc, component or s["eq_component"], s)
+    measure.save(session, s)
+    return out
+
+
+@tool(WRITES_FILE)
+def eq_page(session: str, out_path: str | None = None) -> dict:
+    """Write the session's page (HTML, refreshes every 5 s): the zone's plan with the positions done, to do
+    and to check, the curves and the proposed filters. Open it on a phone or a laptop while walking the mic
+    around a big room. Default: next to the session file."""
+    from qsys_mcp import measure
+    out = out_path or session.rsplit(".", 1)[0] + ".html"
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write(measure.page(_session(session)))
+    return {"page": out}
 
 
 # ---- Knowledge ------------------------------------------------------------------------------

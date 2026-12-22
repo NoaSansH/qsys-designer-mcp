@@ -219,7 +219,9 @@ Blocks can be placed for you, along the signal flow:
 | type | keys (all optional) |
 |---|---|
 | `meeting` | `mics`: `core` (two analog mics on Flex inputs `mic_inputs` [1, 2], AEC in the Core) or `dante` (a ceiling mic with its own AEC); `speakers` [L, R]; `teams` (default true: Teams/Zoom mute synced over USB HID) |
-| `divisible` | `rooms` ["Salle A", "Salle B"], `inputs` (each room's program source), `speakers`; modes Off, Separate, Combined |
+| `divisible` | `rooms` ["Salle A", "Salle B"] (2 to 8, or `count`), `inputs` (each room's program source), `speakers`, a wall between each pair of neighbours ("Mur A-B"), `sensors` (one per wall, in order: {"block": "GPIO_IN", "control": "pin_1_contact_in"} or null for a button only); modes Off, Separate, Combined; each wall is a button (or follows its sensor), joined rooms share the leader's source and volume |
+| `paging` | `zones` [{"name": "Hall", "speakers": [3]}, ...] (1 to 8), `music` (Flex input, default 1), `page_mic` (default 2); the music ducks under a page; buttons "Appel" (all zones) and "Appel <zone>", held while talking; modes Off, On |
+| `training` | `mics` (1 to 6 Flex inputs, an AEC each, then the automixer), `camera` ({"driver": "visca", "host": "192.168.1.60"}, any `devices` driver): the camera follows whoever speaks (the automixer's open channel, preset N for mic N, home preset 0 when nobody speaks) |
 | `auditorium` | `sources` [{"label": "PC", "inputs": [1, 2]}, ...] (1 to 6), `mics` [5, 6] (speech mics to the PA, with their own volume), `zones` [{"name": "Salle", "speakers": [1, 2]}, {"name": "Retour", "speakers": [3, 4]}] |
 | all | `name`, `lang` (fr / en), `core` (merged into spec.core), `panel` ({"theme", "format", "logo"} or false), `logic` (keys over the generated room logic: `modes`, `volumes`, `idle_mode`...), `extra` (a spec fragment added as is: what the room has beyond its type) |
 
@@ -248,7 +250,14 @@ A room's control logic is one Text Controller that `make_room_logic` generates, 
 - `mic_mute.hid`: a USB HID Conferencing block; Teams/Zoom mute and the room mute follow each other.
 - Optional per volume: `gain_control`, `mute_control` (default `gain`, `mute`); `sources.control` defaults to `select`; `mic_mute.control` to `mute`.
 - Controls made: `Mode` and `Status` (text), `Mode_<name>`, `Volume_<name>`, `VolumeUp_<name>`, `VolumeDown_<name>`, `Mute_<name>`, `MicMute`, `Source` and `Source_<n>`: put them on a UCI.
-- The blocks it drives get Script Access for scripts (None becomes Script, External becomes All). The Lua has five commented sections; only section 1, `REGLAGES`, depends on the room.
+- The blocks it drives get Script Access for scripts (None becomes Script, External becomes All); `"crestron": true` gives them All, for a control system over QRC. The Lua has five commented sections; only section 1, `REGLAGES`, depends on the room.
+
+More keys, each optional:
+
+- `switches` [{"name": "Appel", "type": "momentary" | "toggle", "set": [{"block", "control", "on", "off"}], "idle_off": true}]: free buttons (`Switch_<name>`); a momentary one is on while held.
+- `partitions` {"block": "ROUTE" (a mixer, room i's source on input i, room j on output j), "rooms": ["A", "B", "C"], "walls": [{"name": "Mur A-B", "sensor": {"block", "control"}}], "link_volumes": true}: movable walls (`Wall_<name>`); each room hears its group's leader (the first room of each joined group); a mode may set `"walls": [true, false]`.
+- `devices` [{"name": "Projecteur", "driver": "pjlink" | "samsung_mdc" | "sony_bravia" | "extron_sis" | "visca" | "raw", "host": "192.168.1.50", "port", "id", "password", "on_in": ["Meeting"], "inputs": {"Meeting": "31"}, "commands": {"power_on": "...", "power_off": "..."} (raw)}]: displays, projectors, switchers and cameras over TCP, switched on in `on_in` modes (default: every mode but the idle one) and set to the mode's input; `Dev_<name>_Power` and `Dev_<name>_Status` (online, power, last error); reconnects by itself, PJLink and Extron passwords handled.
+- `camera_follow` {"mics": [{"gate": {"block": "AMX", "control": "channel_1_open"}, "shot": {"device": "Camera", "preset": 1}}], "home": {"device": "Camera", "preset": 0}, "hold": 1.5, "release": 5}: the camera goes to the shot of the mic that has spoken for `hold` seconds and back home `release` seconds after the last one; `shot` can be `{"snapshot": {"controller", "number"}}` for a Q-SYS camera; button `CameraFollow`.
 
 ## Room panel
 
