@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.0 (2026-12-21)
+
+- **The tools never close a Designer you opened.** `open_design`, `emulate_design`, `deliver_design` and the calibration tools only close the Designer windows they started (remembered across restarts), even when they discard their own test copy's changes; before, they closed every Designer, and an unsaved design could be lost. `close_design(include_others=True)` closes the others when you ask. They stop if your Designer is emulating.
+- **Audio rules reviewed by four independent experts** (AEC, gain and mics, PA and zones, Teams/USB) and made automatic in `audit_design` and `deliver_design`, on the links Designer really compiles (wires and signal names, either way round):
+  - the AEC reference is traced from each reference input back to its tap, which must feed the speaker outputs (after volume, EQ and limiter); the trace is returned (`aec_reference_trace`) as the proof; a reference fed from the mix, or not connected, is blocking;
+  - mics mixed or automixed before the AEC, a mic reaching the far end without echo cancelling, a far-end speaker channel missing from the reference;
+  - mics are found on Flex and Dante channels (what feeds an AEC or an automixer), not only on Mic/Line cards; speech reinforcement (`roles.reinforced_mics`) is checked for an automixer and feedback control instead of being refused;
+  - a Flex channel used as input and output; no limiter as the last block before the amp;
+  - every room-logic mode is checked like a snapshot, and the idle mode must be silent (nothing to the speakers, no mic open, nothing to the far end).
+- Generated rooms fixed by the review: auditorium mics automixed and sent to the main zone only, closed for a film, volumes stored; divisible "Combined" plays room A's source in both rooms instead of summing two programs; Flex channels never shared between inputs and outputs; paging mic muted until a page; a Teams call wakes the room, and the Teams mute is pressed at most twice. The design guide said the AEC reference is taken before non-linear processing: it now says after the limiter, exactly what goes to the amp.
+- **`room_from_brief`**: a whole room from a short brief (`{"type": "meeting", "name": "Salle Léman"}`): meeting room (Teams/Zoom, AEC in the Core or a Dante mic), divisible room or auditorium (sources, speech mics, several speaker zones). Audio from the verified templates, the room script and its panel, as a short spec; `logic`, `panel` and `extra` adapt it to any room.
+- **`make_room_web`**: the room's touch panel as one HTML5 page (offline, no build) driving the room script over QRWC, the Core's WebSocket API (Designer 10+): themes `nuit`, `clair`, `marine`, phone to wall screen, `?demo=1` to look at it without a Core.
+- **`deliver_design`**: build, then check, audit, bindings, panel lint, Designer's Check Design, emulation, stored values and a scenario per mode, in one call, with a verdict (`ok` / `to fix`) and what to fix.
+- **Standard room script** (`make_room_logic`, or `room_logic` in a spec): modes, volumes, mic mute synced with Teams/Zoom over USB HID, sources, idle mode, in one Text Controller whose Lua has five commented sections; only the settings table is generated. Self-tested in the Lua bench. The blocks it drives get Script Access.
+- **Touch panels** (`make_room_panel`, or `room_panel` in a spec): themes `sombre`, `clair`, `marine`, the usual screen sizes and portrait, bound only to the room script's controls. `lint_uci` checks any UCI (overlaps, off-screen, finger size, labels that don't fit, WCAG contrast); `preview_panel` draws a UCI spec before it is built, with its colours.
+
 ## 0.8.0 (2026-12-21)
 
 - **QRC session for a Core**: `qrc_connect` opens one session, logged on once, kept open with `NoOp` and reconnected by itself; the last EngineStatus the Core pushes is kept. The emulator keeps a connection per call. Credentials can be given to `qrc_connect` (`user`, `password`) as well as by environment.

@@ -202,6 +202,7 @@ local function newControl(name, min, max, text)
     raw.String = __str(v)
     raw.Position = (max > min) and math.max(0, math.min(1, (v - min) / (max - min))) or 0
   end
+  c.Trigger = function(self) setValue(1); self.Triggered = (rawget(self, "Triggered") or 0) + 1 end
   setmetatable(c, {
     __index = function(_, k)
       if k == "Value" or k == "String" or k == "Position" then return raw[k] end

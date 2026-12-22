@@ -24,12 +24,17 @@ from qsys_mcp.qrc.client import QrcClient, QrcError
 mcp = MCPServer(
     "qsys-designer",
     instructions=(
-        "Unofficial tools for building and testing Q-SYS designs. Workflow: read qsys://spec-format, "
+        "Unofficial tools for building and testing Q-SYS designs. For a whole room (meeting room, divisible "
+        "room, auditorium, or one close to them), start from room_from_brief. Workflow: read qsys://spec-format, "
         "use probe_components to learn the classes you need (properties, pins, controls), write a spec, "
-        "build_design to a NEW file, read_design + check_design to verify what was saved, then "
-        "emulate_design and the qrc_* tools (qrc_get, qrc_set, qrc_mixer, qrc_snapshot, qrc_watch) to test control logic. calibrate_values measures stored "
-        "values on the engine. Never overwrite an existing design unless the user asked for that. "
+        "deliver_design to a NEW file (it builds, checks, audits, runs Check Design, emulates and tests, and "
+        "says what blocks); fix every blocking finding and deliver again until the verdict is ok. "
+        "emulate_design and the qrc_* tools (qrc_get, qrc_set, qrc_mixer, qrc_snapshot, qrc_watch) explore a "
+        "running design by hand. calibrate_values measures stored values on the engine. Never overwrite an existing design unless the user asked for that. "
         "Emulation has no audio: report signal paths as statically verified, not as heard. "
+        "Never tell the user a signal path is checked or verified (an AEC reference above all) without quoting the "
+        "traced path the tools returned (deliver_design / audit_design: aec_reference_trace); a picture or a label "
+        "proves nothing. "
         "Read qsys://lua-api before writing Lua and qsys://design-guide before reviewing a design."
     ),
 )
@@ -184,6 +189,122 @@ def edit_design(path: str, ops: list[dict], out_path: str | None = None, spec_di
     All ops: see qsys://spec-format, "Editing a design". Writes `path` in place unless out_path (a new
     file) is given; edit in place only when the user asked for that file to change."""
     return designs.edit(path, ops, out_path, spec_dir)
+
+
+@tool(READ_ONLY)
+def room_from_brief(brief: dict) -> dict:
+    """A whole room from a short brief: the audio (verified templates), its control logic and its touch panel,
+    as a spec ready for deliver_design. {"type": "meeting" | "divisible" | "auditorium", "name": ...} is
+    enough; every other key adapts the room: meeting (mics "core" or "dante", mic_inputs, speakers, teams),
+    divisible (rooms, inputs, speakers), auditorium (sources [{label, inputs}], mics, zones [{name,
+    speakers}]), and for all: lang, core, panel ({theme, format, logo} or false), logic (keys over the room
+    logic: modes, volumes...), extra (spec fragment added as is: anything the room has beyond the type).
+    Details: qsys://spec-format, "Room from a brief". Returns the spec, what it builds, and the next step.
+    Show the summary to the user, adapt the spec to the room, then deliver_design."""
+    from qsys_mcp import roombrief
+    return roombrief.build(brief)
+
+
+@tool(WRITES_FILE)
+def make_room_logic(config: dict, name: str = "ROOM_CONTROL", path: str | None = None, out_path: str | None = None,
+                    test: bool = True) -> dict:
+    """A room's control logic as one readable Text Controller, from a short config: modes (what each sets,
+    a snapshot to recall, mic mute, volumes muted, a source), volumes (gain blocks, range, default, step),
+    the mic mute (blocks, optional Teams/Zoom HID sync), sources (a router control and its choices), the
+    idle mode. The Lua has 5 commented sections; only section 1 (RÉGLAGES) is generated, the rest is the
+    same tested engine in every room. Config format: qsys://spec-format, "Room logic". Returns the spec
+    component (or put {"name", "room_logic": config} straight in a spec), the blocks it drives, and a
+    self-test run in the Lua bench (each mode, volume limits, idle keeps mics muted, sources).
+    With path: the logic is added to that design (replacing a block of that name, same place), and the
+    blocks it drives get Script Access for scripts; written to out_path, or in place if none is given
+    (only when the user asked for that file to change)."""
+    from qsys_mcp import luatest, roomlogic
+    comp = roomlogic.component(config, name)
+    out = {"component": comp, "blocks_used": {b: sorted(c) for b, c in roomlogic.blocks_used(config).items()}}
+    if test:
+        try:
+            r = luatest.run(comp["text_controller"]["lua"], comp["text_controller"]["controls"], roomlogic.self_test(config))
+            out["self_test"] = {k: r[k] for k in ("ok", "checks", "passed", "failures", "error") if k in r}
+        except FileNotFoundError as e:
+            out["self_test"] = {"skipped": str(e)}
+    if path:
+        design = designs.read(path)
+        have = {c["name"]: c for c in design["components"]}
+        ops, placed = [], dict(comp)
+        if name in have:
+            old = have[name]
+            placed.update({k: old[k] for k in ("x", "y", "page") if old.get(k) is not None})
+            ops.append({"op": "remove_component", "component": name})
+        ops.append({"op": "add_component", "component": placed})
+        for b in out["blocks_used"]:
+            access = (have.get(b) or {}).get("script_access")
+            if access in designs.SCRIPT_OPEN:
+                ops.append({"op": "set_access", "component": b, "script_access": designs.SCRIPT_OPEN[access]})
+        out["edit"] = designs.edit(path, ops, out_path)
+    return out
+
+
+@tool(WRITES_FILE)
+def make_room_panel(config: dict, component: str = "ROOM_CONTROL", theme: str = "sombre", format: str = "1280x800",
+                    name: str | None = None, logo: str | None = None, path: str | None = None,
+                    out_path: str | None = None) -> dict:
+    """The users' touch panel for a room logic (the config of make_room_logic, whose Text Controller is
+    `component`): title bar with the room and its mode, big mode buttons, sources, the mic mute, volumes
+    with fader, + / - and mute, and an Audio page when volumes don't fit. It binds only to the logic's
+    controls. theme: sombre, clair or marine. format: 1280x800 (TSC-70 / TSC-101 class), 1920x1200,
+    1920x1080, 1280x720, 1024x600, 800x480, 800x1280 (portrait) or WIDTHxHEIGHT. Returns the UCI spec (for
+    spec.ucis) and its lint. With path: added to that design (replacing a UCI of that name), written to
+    out_path or in place (only when the user asked for that file to change)."""
+    from qsys_mcp import panel
+    uci = panel.build(config, component, name, theme, format, logo=logo)
+    out = {"uci": uci, "lint": panel.lint(uci)}
+    if path:
+        design = designs.read(path)
+        ops = ([{"op": "remove_uci", "name": uci["name"]}] if any(u["name"] == uci["name"] for u in design.get("ucis", [])) else [])
+        out["edit"] = designs.edit(path, ops + [{"op": "add_uci", "uci": uci}], out_path)
+    return out
+
+
+@tool(WRITES_FILE)
+def make_room_web(out_path: str, config: dict | None = None, spec: dict | None = None, component: str = "ROOM_CONTROL",
+                  theme: str = "nuit", core: str | None = None, subtitle: str = "", help_text: str = "",
+                  accent: str | None = None, lang: str | None = None) -> dict:
+    """The room's touch panel as one HTML5 page (no build, works offline) that drives the room logic over QRWC,
+    the Core's WebSocket API (Designer 10.0+): modes, sources, mic mute, volumes, current mode and status, all
+    read back from the Core. Give the room logic `config` (make_room_logic's), or a `spec` holding a room_logic
+    component (room_from_brief's). theme: nuit, clair or marine; accent: a #RRGGBB colour; core: the Core's
+    address baked in (else ?core=<ip> in the page address; ?key=<token> when Access Control is on; ?tls=0 for
+    ws:// when the browser doesn't trust the Core's certificate; ?demo=1 to look at it without a Core).
+    Writes out_path (a new .html). The Core needs its WebSocket service on (Core Manager > Network >
+    Services) and a running design; emulation isn't reachable by QRWC."""
+    from qsys_mcp import webpanel
+    if os.path.exists(out_path):
+        raise FileExistsError(f"{out_path} exists: pick a new file name")
+    if config is None:
+        logics = [c for c in (spec or {}).get("components", []) if "room_logic" in c and
+                  (c.get("name") == component or component == "ROOM_CONTROL")]
+        if not logics:
+            raise ValueError("give config, or a spec with a room_logic component")
+        config, component = logics[0]["room_logic"], logics[0].get("name", component)
+    page = webpanel.build(config, component, theme, lang, core, subtitle, accent, help_text)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(page)
+    url = "file:///" + os.path.abspath(out_path).replace(os.sep, "/").lstrip("/")
+    return {"path": os.path.abspath(out_path), "component": component, "controls": webpanel.controls(config),
+            "open": url + ("" if core else "?demo=1"),
+            "core_needs": ["Designer 10.0 or later on the Core", "Core Manager > Network > Services: WebSocket on",
+                           f"{component}: Script Access External or All (room_logic sets External)",
+                           "an access token (?key=...) when Access Control is on"]}
+
+
+@tool(READ_ONLY)
+def lint_uci(path: str, uci: str | None = None) -> dict:
+    """Check a design's UCIs for what makes a panel hard to use: controls overlapping, elements off the
+    screen, buttons too small for a finger, text or labels with too little contrast."""
+    from qsys_mcp import panel
+    design = designs.read(path)
+    ucis = [u for u in design.get("ucis", []) if not uci or u["name"] == uci]
+    return {"ucis": [u["name"] for u in ucis], "findings": [f for u in ucis for f in panel.lint(u)]}
 
 
 @tool(READ_ONLY)
@@ -369,6 +490,26 @@ def check_design(path: str, paths: list[dict] | None = None, allow_unconnected: 
     return designs.check(designs.read(path), paths, allow_unconnected)
 
 
+@tool(WRITES_FILE)
+async def deliver_design(path: str, spec: dict | None = None, overwrite: bool = False, in_designer: bool = True,
+                         steps: list[dict] | None = None, auto_scenarios: bool = True, paths: list[dict] | None = None,
+                         allow_unconnected: list[str] | None = None, roles: dict | None = None,
+                         designer_version: str | None = None, spec_dir: str | None = None,
+                         discard_changes: bool = False) -> dict:
+    """Build a design (when spec is given) and prove it works, in one call; use this instead of chaining
+    build_design, read_design, check_design, audit_design, designer_check and run_scenario. Stages:
+    wires really connected and path rules (`paths`, as in check_design); audit (feedback, echo loops, AEC
+    reference, gain structure, in every saved snapshot; `roles` as in audit_design); every UCI control and
+    every block and control a Text Controller's Lua uses exists, with Script Access for scripts. With
+    in_designer: Designer's Check Design, then emulation of a test copy where every stored value must come
+    up as stored, every saved snapshot must recall what it holds (auto_scenarios) and `steps` (as in
+    run_scenario) must pass. Returns verdict "ok" or "to fix", findings sorted blocking > warning > info,
+    and what to do next. Writes `path` only when building (overwrite as in build_design)."""
+    from qsys_mcp import delivery
+    return await delivery.deliver(designer, emulator, path, spec, overwrite, designer_version, spec_dir, paths,
+                                  allow_unconnected, roles, steps, auto_scenarios, in_designer, discard_changes)
+
+
 # ---- Running designs in Designer ----------------------------------------------------------
 
 toolset("designer")
@@ -382,18 +523,20 @@ def designer_status() -> dict:
 
 @tool(APP)
 def open_design(path: str, discard_changes: bool = False) -> dict:
-    """Open a .qsys file in the Designer version that saved it. Any Designer already running is closed
-    first (emulation is stopped), so only one design is ever open. If an open design has unsaved changes,
-    nothing is closed and this fails, unless discard_changes=True: only pass that when the user said the
-    changes don't matter. Stopping emulation counts as a change (Designer records the run's values)."""
+    """Open a .qsys file in the Designer version that saved it. A Designer these tools opened before is closed
+    first (emulation is stopped); a Designer the user opened is never touched. If the tools' own design has
+    unsaved changes, nothing is closed and this fails, unless discard_changes=True: only pass that when the
+    user said the changes don't matter. Stopping emulation counts as a change (Designer records the run's
+    values). Fails if a Designer the user opened is emulating (the emulator can only run once)."""
     return designer.open_design(path, discard_changes)
 
 
 @tool(APP)
-def close_design(discard_changes: bool = False) -> dict:
-    """Close every running Designer (stopping emulation first). Fails without closing anything if a design
-    has unsaved changes, unless discard_changes=True (only when the user agreed)."""
-    return {"closed": designer.close_designs(discard_changes)}
+def close_design(discard_changes: bool = False, include_others: bool = False) -> dict:
+    """Close the Designers these tools opened (stopping emulation first). include_others=True also closes
+    the ones the user opened: only when they asked for it. Fails without closing anything if a design has
+    unsaved changes, unless discard_changes=True (only when the user agreed)."""
+    return {"closed": designer.close_designs(discard_changes, include_others)}
 
 
 @tool(APP)
@@ -401,7 +544,7 @@ async def emulate_design(path: str, test_copy: bool = True, discard_changes: boo
     """Open a design and start Designer's emulator, ready for the qrc_* tools. By default this emulates a
     test copy (in the cache folder) with every block's Script Access set to All, so QRC can see everything;
     the original file is not touched. test_copy=False emulates the file itself, with its real access
-    settings. Closes any running Designer first (see open_design for discard_changes)."""
+    settings. Closes the Designer these tools opened before, never the user's (see open_design)."""
     return await runtime.emulate(designer, emulator, path, test_copy, discard_changes)
 
 
@@ -417,7 +560,7 @@ async def calibrate_values(path: str, discard_changes: bool = False) -> dict:
     (positions are what the engine applies at startup). Emulates a test copy, sets each value over QRC,
     reads the engine's position, patches the original file, then restarts on the patched file and
     confirms each value comes up as stored, reporting any linked controls. Measured positions are cached
-    for future builds. Changes the file's stored positions only; closes any running Designer first."""
+    for future builds. Changes the file's stored positions only; closes the Designer these tools opened before, never the user's."""
     return await runtime.calibrate(designer, emulator, path, discard_changes)
 
 
@@ -427,7 +570,7 @@ async def record_snapshots(path: str, snapshots: dict, discard_changes: bool = F
     by the engine, so this emulates a test copy, sets the controls of each snapshot over QRC, presses the
     bank's Save button, saves the copy and copies the banks' saved data into `path`. snapshots:
     {"BANK": {"controller": "CODE_NAME", "snapshots": {"1": [{"component", "control", "value"}], ...}}}.
-    Only the listed banks change in `path`; closes any running Designer first."""
+    Only the listed banks change in `path`; closes the Designer these tools opened before, never the user's."""
     return await runtime.record_snapshots(designer, emulator, path, snapshots, discard_changes)
 
 
@@ -445,7 +588,7 @@ async def run_scenario(path: str, steps: list[dict], discard_changes: bool = Fal
 @tool(APP_SAFE)
 async def learn_block_sizes(path: str, discard_changes: bool = False) -> dict:
     """Let Designer draw a design once (on a test copy) and remember the real size of each kind of
-    block, so automatic layout (spec "layout") spaces blocks exactly. Closes any running Designer first."""
+    block, so automatic layout (spec "layout") spaces blocks exactly. Closes the Designer these tools opened before, never the user's."""
     return await runtime.learn_block_sizes(designer, emulator, path, discard_changes)
 
 
@@ -501,6 +644,14 @@ def preview_design(path: str, view: str = "schematic", name: str | None = None, 
         with open(save_to, "wb") as fh:
             fh.write(data)
     return Image(data=data, format="png")
+
+
+@tool(READ_ONLY, image=True, group="design")
+def preview_panel(uci: dict, page: str | None = None) -> Image:
+    """Picture of a UCI written as in a spec (make_room_panel's `uci`, or one of spec.ucis), before it is
+    built: look at it, fix what looks wrong, then build. Same drawing as preview_design."""
+    from qsys_mcp import preview
+    return Image(data=preview.uci({"ucis": [uci]}, None, page), format="png")
 
 
 @tool(APP_SAFE)

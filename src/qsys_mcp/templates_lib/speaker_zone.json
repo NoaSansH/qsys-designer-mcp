@@ -43,7 +43,10 @@
     "max_gain": 0,
     "min_gain": -100
    },
-   "note": "Stereo gain, panel volume.\nBefore the AEC reference."
+   "note": "Stereo gain, panel volume.",
+   "values": {
+    "gain": -15
+   }
   },
   {
    "name": "EQ",

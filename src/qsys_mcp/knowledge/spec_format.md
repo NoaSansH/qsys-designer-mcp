@@ -212,6 +212,57 @@ Blocks can be placed for you, along the signal flow:
 - `note` on a block puts a note under it (also with blocks you placed yourself).
 - Block sizes come from what Designer actually drew for that kind of block, learned by `learn_block_sizes` and by `record_snapshots`; otherwise they're estimated from the label and the pins. Keep labels short: Designer cuts long ones.
 
+## Room from a brief
+
+`room_from_brief` writes a whole room's spec (audio from the verified templates, a `room_logic` component and a `room_panel` UCI) from a short brief. `{"type": "meeting", "name": "Salle Léman"}` is enough; the rest adapts it:
+
+| type | keys (all optional) |
+|---|---|
+| `meeting` | `mics`: `core` (two analog mics on Flex inputs `mic_inputs` [1, 2], AEC in the Core) or `dante` (a ceiling mic with its own AEC); `speakers` [L, R]; `teams` (default true: Teams/Zoom mute synced over USB HID) |
+| `divisible` | `rooms` ["Salle A", "Salle B"], `inputs` (each room's program source), `speakers`; modes Off, Separate, Combined |
+| `auditorium` | `sources` [{"label": "PC", "inputs": [1, 2]}, ...] (1 to 6), `mics` [5, 6] (speech mics to the PA, with their own volume), `zones` [{"name": "Salle", "speakers": [1, 2]}, {"name": "Retour", "speakers": [3, 4]}] |
+| all | `name`, `lang` (fr / en), `core` (merged into spec.core), `panel` ({"theme", "format", "logo"} or false), `logic` (keys over the generated room logic: `modes`, `volumes`, `idle_mode`...), `extra` (a spec fragment added as is: what the room has beyond its type) |
+
+The spec stays short (templates by name, the logic as its settings), so read it, change what the room needs, then `deliver_design` builds and proves it.
+
+## Room logic
+
+A room's control logic is one Text Controller that `make_room_logic` generates, or that a spec component asks for with `room_logic` instead of `class`:
+
+```json
+{"name": "ROOM_CONTROL", "x": 1200, "y": 60, "room_logic": {
+  "name": "Salle Léman", "lang": "fr",
+  "volumes": [{"name": "Salle", "block": "ROOM_VOL", "min": -40, "max": 0, "default": -20, "step": 2}],
+  "mic_mute": {"blocks": ["MIC_MUTE"], "hid": "USB_HID"},
+  "sources": {"block": "SRC", "control": "select", "choices": [{"label": "PC", "value": 1}, {"label": "HDMI", "value": 2}]},
+  "modes": [
+    {"name": "Off", "label": "Éteint", "mic_mute": true, "volumes_muted": true,
+     "set": [{"block": "DISPLAY", "control": "power", "value": false}], "snapshot": {"controller": "MODES", "number": 1}},
+    {"name": "Meeting", "label": "Réunion", "mic_mute": false, "volumes_muted": false, "source": 1},
+    {"name": "Presentation", "label": "Présentation", "volumes_muted": false, "source": 2}],
+  "start_mode": "Off", "idle_mode": "Off"}}
+```
+
+- A mode recalls its `snapshot` (a Snapshot Controller's `load_N`), then applies `set`, the mic mute, the volumes' mutes and its source. Pressing the active mode changes nothing.
+- `idle_mode`: while in it, mics and volumes stay muted whatever presses them (panel, QRC, another script), and entering it puts each volume back to its `default`.
+- `mic_mute.hid`: a USB HID Conferencing block; Teams/Zoom mute and the room mute follow each other.
+- Optional per volume: `gain_control`, `mute_control` (default `gain`, `mute`); `sources.control` defaults to `select`; `mic_mute.control` to `mute`.
+- Controls made: `Mode` and `Status` (text), `Mode_<name>`, `Volume_<name>`, `VolumeUp_<name>`, `VolumeDown_<name>`, `Mute_<name>`, `MicMute`, `Source` and `Source_<n>`: put them on a UCI.
+- The blocks it drives get Script Access for scripts (None becomes Script, External becomes All). The Lua has five commented sections; only section 1, `REGLAGES`, depends on the room.
+
+## Room panel
+
+The users' touch panel for a room logic: `make_room_panel` returns it as a UCI spec, or a spec asks for it in `ucis` with `room_panel` instead of `pages`:
+
+```json
+{"name": "Salle Léman", "room_panel": {"logic": "ROOM_CONTROL", "theme": "sombre", "format": "1280x800", "logo": "logo.png"}}
+```
+
+- `logic`: the `room_logic` component it drives (optional when the spec has only one). It binds only to that logic's controls, so the panel and the script can't disagree.
+- `theme`: `sombre` (dark), `clair` (light) or `marine`. `format`: `1280x800` (TSC-70 / TSC-101 class), `1920x1200`, `1920x1080`, `1280x720`, `1024x600`, `800x480`, `800x1280` (portrait) or `WIDTHxHEIGHT`. Sizes follow the short side of the screen.
+- Home: room name and current mode, big mode buttons (the idle mode in red), sources, the mic mute, up to two volumes (+, fader, −, mute) and the status line. Other volumes go on an Audio page (all of them in portrait), with a link between pages.
+- `lint_uci` (and `deliver_design`) check any UCI for controls overlapping, elements off the screen, buttons too small for a finger, labels that don't fit, and text or labels with too little contrast (WCAG). `preview_panel` draws a UCI spec before it is built.
+
 ## Exporting a design
 
 `export_design` writes any saved design back as a spec (`spec`) with its snapshot contents (`snapshots`). `build_design` on the spec gives the same design: blocks and their positions, the properties that differ from each class's defaults, stored values with their positions, wires and signal names, links by name (`signals`), notes and zones, snapshot banks and controllers, named controls, UCIs element by element. `record_snapshots` with `snapshots` then puts the snapshot contents back. Plugin blocks keep their plugin's code (`plugin_source`), so the plugin needn't be installed; Text Controllers keep their configuration as it is (`text_controller.config`) and their Lua. Core and device blocks come back as `inventory` placeables, devices with their model and settings (`set`, `usb_bridge`), and the File > Design Properties that were changed.
@@ -257,6 +308,7 @@ Other checks and documents:
 
 - `check_contract` checks what a control system or a script expects of the design: blocks by code name, Script Access (`qrc`, `script` or `both`) and the controls read or written. `list_controls` lists every control of the blocks.
 - `check_simpl` builds that contract from a Crestron SIMPL program (`.smw`) and its Q-SYS modules' `.usp` files (QscQsys library: Fader, Meter, Camera, Snapshot Controller, Generic Component Control), then checks it: each module instance's component name, and the controls it uses (for a camera, only the joins wired in the program). Other modules can be described with `modules`.
+- `audit_design` traces each AEC reference back to its tap (`aec_reference_trace`): the tap must feed the speaker outputs, after the volume, EQ and limiter, or the audit blocks. It also blocks mics mixed before the AEC, a mic reaching the far end without echo cancelling, a Flex channel used both ways, and an idle mode that isn't silent (room-logic modes are checked like snapshots). `roles.reinforced_mics` marks speech reinforcement, `roles.aec_reference` a reference sent to a mic with its own AEC; `room_from_brief` puts them in `spec.roles`.
 - `audit_design` looks for what makes a room unusable: a mic reaching the speakers (feedback), a PC getting its own audio back, an AEC reference taken before the room volume, blocks with no connection, limiter thresholds above 0 dBFS, high stored gains, blocks open to QRC. Paths follow the wires and signal names through each block in its state (muted or -100 dB crosspoints, muted gains), in the stored values and in every snapshot. It also checks the gain structure: a nominal -20 dBFS (or `roles.levels` per source) is carried through gains, mixer gains and limiters, summed where sources meet; clipping, little headroom (above -6 dBFS) and levels lost in the noise (below -45 dBFS) at outputs are reported, with each output's level per state in `output_levels`. `roles` names the mics, speakers, PC links, AEC reference and volume when the inferred ones aren't right.
 - `document_design` writes an HTML document of the design (inventory, blocks and settings, wires and signal names, snapshot banks and, with `with_snapshot_values`, what each snapshot sets, UCIs, notes). `compare_designs` lists what changed between two versions, including what each snapshot sets.
 - `read_snapshots` gives what every saved snapshot sets, read from the file without Designer: `{bank: {"1": {"BLOCK.control": value}}}`.

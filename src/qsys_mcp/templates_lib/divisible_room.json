@@ -5,8 +5,8 @@
   "PGM_A": 1,
   "PGM_B": 2,
   "OUTPUTS": "Flex Out",
-  "SPK_A": 1,
-  "SPK_B": 2,
+  "SPK_A": 3,
+  "SPK_B": 4,
   "PREFIX": ""
  },
  "param_help": {

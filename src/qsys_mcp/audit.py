@@ -26,6 +26,9 @@ from qsys_mcp.designs import ENDPOINT_RE, NON_PASSING
 
 SPEAKER_CLASSES = re.compile(r"^(io_card_(flex|line)_out|amplifier|io_card_.*_out_)")
 MIC_CLASSES = re.compile(r"^io_card_mic_line_in")
+AEC_CLASSES = re.compile(r"^acoustic_echo_canceler")
+BEFORE_AEC_OK = re.compile(r"^(equalizer|filter|high_pass|gain$|delay)")   # an HPF, a preamp trim: fine before an AEC
+FEEDBACK_CONTROL = re.compile(r"feedback|fbs|notch|equalizer|filter")
 OFF_DB = -99.5
 NOMINAL = -20.0          # dBFS a source is assumed to deliver
 CLIP, HEADROOM, NOISE = 0.0, -6.0, -45.0
@@ -55,6 +58,21 @@ def _num(name: str):
     return (int(m.group(1)), (m.group(2) or "").lower()) if m else (None, "")
 
 
+def links(design: dict) -> list[tuple[str, str]]:
+    """(output pin, input pin) for every wire and signal name, as Designer really connects them when the
+    design says so (compiled_links), else as drawn (a wire may be stored either way round)."""
+    out = []
+    for a, b in design.get("compiled_links") or design["wires"]:
+        if ".in." in a and ".out." in b:
+            a, b = b, a
+        out.append((a, b))
+    return out
+
+
+def _block(pin: str) -> str:
+    return pin.split(".", 1)[0]
+
+
 class Graph:
     def __init__(self, design: dict, state: dict | None = None):
         """state: {"BLOCK.control": value} over the stored values (a snapshot's contents)."""
@@ -64,8 +82,10 @@ class Graph:
         self.edges = defaultdict(list)
         self.gain = {}                     # (from pin, to pin) -> dB through a block
         self.ceiling = {}                  # output pin -> the most it can carry (a limiter's threshold)
-        for a, b in design["wires"]:
+        self.back = defaultdict(list)       # input pin -> output pins wired to it
+        for a, b in links(design):
             self.edges[a].append(b)
+            self.back[b].append(a)
         for c in design["components"]:
             ins = [p for p in c["pins"] if p["dir"] == "in" and not p.get("control")]
             outs = [p for p in c["pins"] if p["dir"] == "out" and not p.get("control")]
@@ -224,12 +244,169 @@ def infer_roles(design: dict) -> dict:
     comps = design["components"]
     speakers = [c["name"] for c in comps if SPEAKER_CLASSES.match(c["class"])]
     mics = [c["name"] for c in comps if MIC_CLASSES.match(c["class"])]
-    links = []
+    for p in _mic_pins(design):                       # Flex / Dante channels feeding an AEC or an automixer
+        if p not in mics and _block(p) not in mics:
+            mics.append(p)
+    pairs = []
     rx = {c["properties"].get("bridge_name"): c["name"] for c in comps if c["class"] == "usb_receiver"}
     for c in comps:
         if c["class"] == "usb_transmitter" and c["properties"].get("bridge_name") in rx:
-            links.append([rx[c["properties"]["bridge_name"]], c["name"]])
-    return {"mics": mics, "speakers": speakers, "pc_links": links}
+            pairs.append([rx[c["properties"]["bridge_name"]], c["name"]])
+    return {"mics": mics, "speakers": speakers, "pc_links": pairs}
+
+
+# ---- echo cancelling: traced, never assumed -------------------------------------------------------
+
+def _comp(design: dict, name: str) -> dict | None:
+    return next((c for c in design["components"] if c["name"] == name), None)
+
+
+def _signal_ins(c: dict) -> list[dict]:
+    return [p for p in c["pins"] if p["dir"] == "in" and _audio(p)]
+
+
+def _aec_pins(design: dict) -> list[tuple[str, list[str], list[str]]]:
+    """(AEC block, its mic input pins, its Reference input pins)."""
+    out = []
+    for c in design["components"]:
+        if AEC_CLASSES.match(c["class"]):
+            ins = _signal_ins(c)
+            ref = [f"{c['name']}.in.{p['index']}" for p in ins if p["name"].lower().startswith("reference")]
+            mic = [f"{c['name']}.in.{p['index']}" for p in ins if not p["name"].lower().startswith("reference")]
+            out.append((c["name"], mic, ref))
+    return out
+
+
+def _upstream(design: dict, g: Graph, pin: str, through) -> tuple[list[list[str]], list[str]]:
+    """Walk back from an input pin: over wires, and through the blocks `through(c)` accepts (from any of
+    their outputs to all their signal inputs). Returns the paths that end on an output pin of a block
+    `through` refuses (each path: that pin first, `pin` last) and the blocks crossed."""
+    paths, crossed, todo, seen = [], [], [[pin]], set()
+    while todo:
+        path = todo.pop()
+        for src in g.back.get(path[0], []):
+            if src in seen:
+                continue
+            seen.add(src)
+            c = _comp(design, _block(src))
+            if c is not None and through(c) and _signal_ins(c):
+                crossed.append(c["name"])
+                for p in _signal_ins(c):
+                    todo.append([f"{c['name']}.in.{p['index']}", src] + path)
+            else:
+                paths.append([src] + path)
+    return paths, crossed
+
+
+def _mic_pins(design: dict) -> list[str]:
+    """Source channels (a block with no signal input) that reach an AEC's mic input, or an automixer
+    straight, through nothing but filters and trims."""
+    g = Graph(design, {})
+    found = []
+    targets = [p for _, mic, _ in _aec_pins(design) for p in mic]
+    for c in design["components"]:
+        if c["class"].startswith("auto_mixer"):
+            targets += [f"{c['name']}.in.{p['index']}" for p in _signal_ins(c)]
+    for t in targets:
+        for path in _upstream(design, g, t, lambda c: bool(BEFORE_AEC_OK.match(c["class"])))[0]:
+            c = _comp(design, _block(path[0]))
+            if c is not None and not _signal_ins(c) and path[0] not in found:
+                found.append(path[0])
+    return found
+
+
+def _speaker_pins(g: Graph, roles: dict) -> set[str]:
+    return {p for s in roles["speakers"] for p in g.pins(s, "in")}
+
+
+def echo_cancelling(design: dict, roles: dict) -> tuple[list[tuple[str, str, str]], list[dict]]:
+    """The AEC rules, on the real links. Returns findings (severity, rule, detail) and, for every AEC
+    reference, the traced proof: each tap pin, what it feeds, and the path down to the reference."""
+    g = Graph(design, {})
+    found, traces = [], []
+    spk = _speaker_pins(g, roles)
+    refs = [(aec, r) for aec, _, rs in _aec_pins(design) for r in rs]
+    for extra in ([roles["aec_reference"]] if isinstance(roles.get("aec_reference"), str) else roles.get("aec_reference") or []):
+        refs += [(_block(extra), p) for p in g.pins(extra, "in")]
+
+    ref_pins = {r for _, r in refs}
+
+    def ref_leg(c: dict, depth: int = 0) -> bool:
+        """A mixer or gain whose outputs go only to references (or to other such blocks): it sums the
+        speaker feed into the reference, so the tap is further up."""
+        if c["class"] not in ("mixer", "gain") or depth > 3:
+            return False
+        outs = [f"{c['name']}.out.{p['index']}" for p in c["pins"] if p["dir"] == "out" and _audio(p)]
+        targets = [q for o in outs for q in g.edges.get(o, [])]
+        if not targets:
+            return False
+        for q in targets:
+            if q in ref_pins:
+                continue
+            nxt = _comp(design, _block(q))
+            if nxt is None or not ref_leg(nxt, depth + 1):
+                return False
+        return True
+
+    for aec, ref in refs:
+        if not g.back.get(ref):
+            found.append(("error", "AEC reference not connected", f"{ref}: nothing feeds it, the AEC can't cancel any echo"))
+            continue
+        paths, _ = _upstream(design, g, ref, ref_leg)
+        for path in paths:
+            tap = path[0]
+            feeds = [q for q in g.edges.get(tap, []) if q in spk]
+            c = _comp(design, _block(tap))
+            trace = {"reference": ref, "tap": tap, "tap_block": f"{_block(tap)} ({c['class'] if c else '?'})",
+                     "tap_feeds_speakers": feeds, "path": " -> ".join(path)}
+            traces.append(trace)
+            if not feeds:
+                found.append(("error", "AEC reference is not the signal sent to the amp",
+                              f"{ref} is fed from {tap} ({trace['tap_block']}), which goes to "
+                              f"{', '.join(g.edges.get(tap, [])) or 'nothing else'}, not to a speaker output: tap the "
+                              "reference on the pins that feed the speakers, after the volume, EQ and limiter"))
+            elif c is not None and not c["class"].startswith(("limiter", "compressor")):
+                found.append(("warning", "AEC reference tapped after a block other than a limiter",
+                              f"{tap} ({trace['tap_block']}) feeds the speakers and the reference: fine only if nothing "
+                              "after the volume and EQ is missing (normally the limiter is the last block)"))
+    # what reaches the speakers from the far end must be in the reference
+    if refs:
+        tapped = {q for t in traces for q in t["tap_feeds_speakers"]}
+        far = [p for rx, _ in roles["pc_links"] for p in g.pins(rx, "out")]
+        heard = g.reach(far) & spk
+        missing = sorted(heard - tapped)
+        if missing:
+            found.append(("warning", "a loudspeaker channel carrying the far end is missing from the AEC reference",
+                          ", ".join(missing[:6])))
+    # mics go into the AEC alone, before any mixing or automixing
+    for aec, mics, _ in _aec_pins(design):
+        for m in mics:
+            paths, _ = _upstream(design, g, m, lambda c: bool(BEFORE_AEC_OK.match(c["class"])))
+            for path in paths:
+                c = _comp(design, _block(path[0]))
+                if c is not None and _signal_ins(c):
+                    found.append(("error", "microphones are mixed or processed before the AEC",
+                                  f"{m} is fed from {path[0]} ({c['class']}): each mic needs its own AEC channel, "
+                                  "straight from the mic (an HPF is fine), and the automixer after the AEC"))
+    return found, traces
+
+
+def flex_conflicts(design: dict) -> list[str]:
+    """Flex channels used as an input and as an output at once."""
+    ins, outs = set(), set()
+    for a, b in links(design):
+        ca, cb = _comp(design, _block(a)), _comp(design, _block(b))
+        if ca is not None and "flex_in" in ca["class"]:
+            ins.add(int(a.rsplit(".", 1)[1]) if a.rsplit(".", 1)[1].isdigit() else -1)
+        if cb is not None and "flex_out" in cb["class"]:
+            outs.add(int(b.rsplit(".", 1)[1]) if b.rsplit(".", 1)[1].isdigit() else -1)
+    for c in design["components"]:
+        if "flex_out" in c["class"]:
+            for k, v in c.get("values", {}).items():
+                m = re.match(r"channel_(\d+)_flex_output_enable$", k)
+                if m and _muted(v):
+                    outs.add(int(m.group(1)))
+    return sorted(str(x) for x in (ins & outs) if x > 0)
 
 
 def _audio(p: dict) -> bool:
@@ -271,12 +448,34 @@ def gain_structure(design: dict, state: dict | None = None, levels: dict | None 
     return {"outputs": outputs, "clipping": clipping}
 
 
-def audit(design: dict, roles: dict | None = None, snapshot_values: dict | None = None) -> dict:
+def _reach_without(g: Graph, starts: list[str], skip_blocks: set[str]) -> set[str]:
+    """Like reach, but never through the blocks named (their inputs don't lead to their outputs)."""
+    seen, q = set(), deque(starts)
+    while q:
+        p = q.popleft()
+        if p in seen:
+            continue
+        seen.add(p)
+        for n in g.edges.get(p, []):
+            if ".in." in p and _block(p) in skip_blocks and _block(n) == _block(p):
+                continue
+            q.append(n)
+    return seen
+
+
+def audit(design: dict, roles: dict | None = None, snapshot_values: dict | None = None,
+          mode_states: dict | None = None, idle_states: list[str] | None = None) -> dict:
+    """mode_states: {"Mode Off": {"BLOCK.control": value}} what each room-logic mode sets, checked like a
+    snapshot; idle_states: the states in which the room must be silent (nothing to the speakers, no mic to
+    the far end)."""
     roles = {**infer_roles(design), **(roles or {})}
     states = {"stored values": {}}
     for bank, snaps in (snapshot_values or {}).items():
         for n, vals in snaps.items():
             states[f"{bank} {n}"] = vals
+    states.update(mode_states or {})
+    reinforced = set(roles.get("reinforced_mics") or [])
+    aecs = {c["name"] for c in design["components"] if AEC_CLASSES.match(c["class"])}
     findings = []
     output_levels = {}
 
@@ -289,8 +488,34 @@ def audit(design: dict, roles: dict | None = None, snapshot_values: dict | None 
         for mic in roles["mics"]:
             reached = g.reach(g.pins(mic, "out"))
             hit = sorted(p for p in spk_in if p in reached)
-            if hit:
+            if hit and (mic in reinforced or _block(mic) in reinforced):
+                if state_name == "stored values":
+                    blocks = {_block(p) for p in reached}
+                    classes = [c["class"] for c in design["components"] if c["name"] in blocks]
+                    if not any(c.startswith("auto_mixer") for c in classes):
+                        add("warning", "speech reinforcement without an automixer or gate",
+                            f"{mic}: every open mic lowers the gain before feedback")
+                    if not any(FEEDBACK_CONTROL.search(c) for c in classes):
+                        add("warning", "speech reinforcement without feedback control (HPF, notch EQ, feedback suppressor)", mic)
+            elif hit:
                 add("error", "microphone reaches the loudspeakers (feedback)", f"{mic} -> {', '.join(hit[:4])}", state_name)
+            far_tx = [p for _, tx in roles["pc_links"] for p in g.pins(tx, "in")]
+            if aecs and far_tx:
+                leak = sorted(p for p in _reach_without(g, g.pins(mic, "out"), aecs) if p in far_tx)
+                if leak:
+                    add("error", "a microphone reaches the far end without echo cancelling",
+                        f"{mic} -> {', '.join(leak[:3])}", state_name)
+        if state_name in (idle_states or []):
+            loud = sorted(p for p in g.reach(list(_sources(design, {}))) if p in spk_in)
+            if loud:
+                add("error", "the room is not silent in its idle mode", ", ".join(loud[:4]), state_name)
+            far_tx = [p for _, tx in roles["pc_links"] for p in g.pins(tx, "in")]
+            heard = sorted(p for m in roles["mics"] for p in g.reach(g.pins(m, "out")) if p in far_tx)
+            if heard:
+                add("error", "the far end hears the room in its idle mode", ", ".join(heard[:3]), state_name)
+            hot = sorted({m for m in roles["mics"] if any(p in spk_in for p in g.reach(g.pins(m, "out")))})
+            if hot:
+                add("error", "microphones open in the idle mode", ", ".join(hot[:4]), state_name)
         for rx, tx in roles["pc_links"]:
             reached = g.reach(g.pins(rx, "out"))
             hit = [p for p in g.pins(tx, "in") if p in reached]
@@ -316,6 +541,19 @@ def audit(design: dict, roles: dict | None = None, snapshot_values: dict | None 
                 add("warning", "AEC reference is not taken after the room volume",
                     f"{roles['aec_reference']} isn't fed from {roles['volume']}: far-end level changes won't follow")
 
+    # echo cancelling, traced on the real links
+    ec, traces = echo_cancelling(design, roles)
+    for sev, rule, detail in ec:
+        add(sev, rule, detail)
+    for ch in flex_conflicts(design):
+        add("error", "a Flex channel is used as an input and as an output", f"channel {ch}")
+    g0 = Graph(design, {})
+    for p in sorted(_speaker_pins(g0, roles)):
+        for src in g0.back.get(p, []):
+            c = _comp(design, _block(src))
+            if c is not None and _signal_ins(c) and not c["class"].startswith(("limiter", "compressor", "amplifier")):
+                add("warning", "no limiter as the last block before the amp", f"{p} is fed from {src} ({c['class']})")
+
     # static hygiene, once
     wired = {p for w in design["wires"] for p in w}
     for f in network_audio(design, wired):
@@ -337,6 +575,6 @@ def audit(design: dict, roles: dict | None = None, snapshot_values: dict | None 
     order = {"error": 0, "warning": 1, "info": 2}
     findings.sort(key=lambda f: order[f["severity"]])
     findings = _merge_states(findings)
-    return {"roles": roles, "states_checked": list(states), "output_levels": output_levels,
+    return {"roles": roles, "states_checked": list(states), "output_levels": output_levels, "aec_reference_trace": traces,
             "errors": sum(f["severity"] == "error" for f in findings),
             "warnings": sum(f["severity"] == "warning" for f in findings), "findings": findings}

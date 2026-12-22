@@ -62,20 +62,47 @@ def test_title_and_choice_helpers():
     assert not app.Designer.is_license_notice({**notice, "buttons": ["OK", "Cancel"]})
 
 
-def test_close_refuses_on_unsaved_and_closes_nothing(monkeypatch):
+@pytest.fixture
+def launched(monkeypatch, tmp_path):
+    monkeypatch.setattr(app, "LAUNCHED_FILE", str(tmp_path / "launched.json"))
+
+
+def mine(*pids):
+    d = app.Designer()
+    d._launched = set(pids)
+    return d
+
+
+def test_close_refuses_on_unsaved_and_closes_nothing(monkeypatch, launched):
     wins = [FakeWindow("Saved - Q-SYS Designer [9.13.1]", 1), FakeWindow("Edited* - Q-SYS Designer [9.13.1]", 2)]
     monkeypatch.setattr(app, "_designer_windows", lambda: wins)
     with pytest.raises(app.AppError, match="Edited"):
-        app.Designer().close_designs()
+        mine(1, 2).close_designs()
     assert not any(w.closed for w in wins)
 
 
-def test_close_all_when_clean(monkeypatch):
+def test_close_only_what_the_tools_opened(monkeypatch, launched):
+    """Noa lost unsaved work: a tool closed the Designer being worked in. Never again, even with discard."""
+    wins = [FakeWindow("Ours - Q-SYS Designer [9.13.1]", 1), FakeWindow("His work* - Q-SYS Designer [10.5.0]", 2)]
+    monkeypatch.setattr(app, "_designer_windows", lambda: wins)
+    monkeypatch.setattr(app.Designer, "_close_instance", lambda self, w, discard: (w.close(), w.title)[1])
+    d = mine(1)
+    assert d.close_designs(discard_changes=True) == ["Ours - Q-SYS Designer [9.13.1]"]
+    assert not wins[1].closed and d._launched == set()
+
+
+def test_close_all_when_asked(monkeypatch, launched):
     wins = [FakeWindow("A - Q-SYS Designer [9.13.1]", 1), FakeWindow("B - Q-SYS Designer [10.3.0]", 2)]
     monkeypatch.setattr(app, "_designer_windows", lambda: wins)
     monkeypatch.setattr(app.Designer, "_close_instance", lambda self, w, discard: (w.close(), w.title)[1])
-    assert app.Designer().close_designs() == [w.title for w in wins]
+    assert mine().close_designs(include_others=True) == [w.title for w in wins]
     assert all(w.closed for w in wins)
+
+
+def test_launched_pids_survive_a_restart(monkeypatch, launched):
+    monkeypatch.setattr(app, "_designer_windows", lambda: [FakeWindow("A - Q-SYS Designer [9.13.1]", 7)])
+    app.Designer()._remember(7)
+    assert app.Designer()._launched == {7}
 
 
 def test_open_rejects_missing_file(tmp_path):
@@ -121,3 +148,30 @@ def test_edit_validates_remove_ops(tmp_path):
         designs.edit(str(f), [{"op": "remove_inventory"}, {"op": "remove_snapshot_bank", "name": ""}])
     text = str(e.value)
     assert "ops[0]: remove_inventory needs `item`" in text and "ops[1]: remove_snapshot_bank needs `name`" in text
+
+
+def test_never_falls_back_to_the_users_window(monkeypatch, launched):
+    """If the design the tools opened is closed under them, they stop instead of acting on another Designer."""
+    class Gone(FakeWindow):
+        handle = 0
+    users = FakeWindow("EPFL - Q-SYS Designer [10.5.0]", 2)
+    monkeypatch.setattr(app, "_designer_windows", lambda: [users])
+    monkeypatch.setattr(app.ctypes, "windll", type("W", (), {"user32": type("U", (), {"IsWindow": staticmethod(lambda h: False)})}), raising=False)
+    d = mine(1)
+    d._win, d._mine_pid = Gone("Ours - Q-SYS Designer [10.5.0]", 1), 1
+    with pytest.raises(app.AppError, match="closed by someone else"):
+        d.window()
+    assert d.window() is users          # once reported, a later explicit call may look at what is open
+
+
+def test_menu_waits_until_designer_fills_it(monkeypatch):
+    """Seen in Designer 10.5: 'Emulate' not found just after the design opened; there a second later."""
+    calls = []
+    def menu(self, path):
+        calls.append(path)
+        if len(calls) < 3:
+            raise app.AppError(f"Menu item 'Emulate' not found in {path!r}")
+    monkeypatch.setattr(app.Designer, "menu", menu)
+    monkeypatch.setattr(app.time, "sleep", lambda s: None)
+    app.Designer().menu_when_ready("File->Emulate")
+    assert calls == ["File->Emulate"] * 3

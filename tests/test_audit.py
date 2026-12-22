@@ -84,4 +84,94 @@ def test_gain_structure_findings():
     assert "clipping at nominal level" in rules(chain(25))
     assert "little headroom at an output" in rules(chain(16))
     assert "very low level at an output" in rules(chain(-30))
-    assert not rules(chain(0)) - {"block with no connection"}
+    assert not rules(chain(0)) - {"block with no connection", "no limiter as the last block before the amp"}
+    assert "no limiter as the last block before the amp" not in rules(chain(0, threshold=-3))
+
+
+# ---- echo cancelling, traced -------------------------------------------------------------------
+
+def conf_room(good=True):
+    """Two Flex mics, an AEC, an automixer, the PC over USB; speakers after VOL -> EQ -> LIM.
+    good: one AEC channel per mic, reference tapped on the limiter outputs that feed the speakers.
+    bad (the mistake seen in a real project): mics automixed into one 'Voix mix' before the AEC, and the
+    reference taken from the mix, before the volume, EQ and limiter."""
+    io = lambda name, n: [pin("in", i, f"Input {i}") for i in range(1, n + 1)] + [pin("out", i, f"Output {i}") for i in range(1, n + 1)]
+    comps = [
+        comp("FLEX_IN", "io_card_flex_in_core", [pin("out", 1, "Channel 1"), pin("out", 2, "Channel 2")]),
+        comp("AEC", "acoustic_echo_canceler_simd", [pin("in", 1, "Input 1"), pin("in", 2, "Input 2"), pin("in", 3, "Reference"),
+                                                    pin("out", 1, "Output 1"), pin("out", 2, "Output 2")]),
+        comp("AMX", "auto_mixer", [pin("in", 1, "Input 1"), pin("in", 2, "Input 2"), pin("out", 1, "Mix Output")]),
+        comp("USB_IN", "usb_receiver", [pin("out", 1, "Channel 1")], properties={"bridge_name": "PC"}),
+        comp("USB_OUT", "usb_transmitter", [pin("in", 1, "Channel 1")], properties={"bridge_name": "PC"}),
+        comp("MIX", "mixer", [pin("in", 1, "Input 1"), pin("out", 1, "Output 1")], {"input_1_output_1_mute": {"value": 0}}),
+        comp("VOL", "gain", io("", 1), {"gain": {"value": -10}, "mute": {"value": 0}}),
+        comp("EQ", "equalizer_parametric", io("", 1)),
+        comp("LIM", "limiter_peak", io("", 1), {"threshold_level": {"value": -3}}),
+        comp("SPK", "io_card_flex_out_core", [pin("in", 3, "Channel 3")]),
+        comp("REF_SUM", "mixer", [pin("in", 1, "Input 1"), pin("out", 1, "Output 1")], {"input_1_output_1_mute": {"value": 0}}),
+    ]
+    wires = [["USB_IN.out.1", "MIX.in.1"], ["MIX.out.1", "VOL.in.1"], ["VOL.out.1", "EQ.in.1"], ["EQ.out.1", "LIM.in.1"],
+             ["LIM.out.1", "SPK.in.3"]]
+    if good:
+        wires += [["FLEX_IN.out.1", "AEC.in.1"], ["FLEX_IN.out.2", "AEC.in.2"], ["AEC.out.1", "AMX.in.1"], ["AEC.out.2", "AMX.in.2"],
+                  ["AMX.out.1", "USB_OUT.in.1"], ["LIM.out.1", "REF_SUM.in.1"], ["REF_SUM.out.1", "AEC.in.3"]]
+    else:
+        wires += [["FLEX_IN.out.1", "AMX.in.1"], ["FLEX_IN.out.2", "AMX.in.2"], ["AMX.out.1", "AEC.in.1"],
+                  ["AEC.out.1", "USB_OUT.in.1"], ["MIX.out.1", "AEC.in.3"]]
+    return {"components": comps, "wires": wires}
+
+
+def rules(r, severity="error"):
+    return {f["rule"] for f in r["findings"] if f["severity"] == severity}
+
+
+def test_good_conference_room_passes_with_a_traced_reference():
+    r = audit.audit(conf_room(True))
+    assert not rules(r), r["findings"]
+    assert "FLEX_IN.out.1" in r["roles"]["mics"] and "FLEX_IN.out.2" in r["roles"]["mics"]
+    [t] = r["aec_reference_trace"]
+    assert t["tap"] == "LIM.out.1" and t["tap_feeds_speakers"] == ["SPK.in.3"]
+    assert t["path"] == "LIM.out.1 -> REF_SUM.in.1 -> REF_SUM.out.1 -> AEC.in.3"
+
+
+def test_reference_from_the_mix_and_mics_mixed_before_the_aec_are_blocking():
+    r = audit.audit(conf_room(False))
+    errs = rules(r)
+    assert "AEC reference is not the signal sent to the amp" in errs
+    assert "microphones are mixed or processed before the AEC" in errs
+    detail = next(f["detail"] for f in r["findings"] if f["rule"] == "AEC reference is not the signal sent to the amp")
+    assert "MIX.out.1" in detail and "VOL.in.1" in detail
+
+
+def test_reference_not_connected_and_mic_bypassing_the_aec():
+    d = conf_room(True)
+    d["wires"] = [w for w in d["wires"] if w != ["REF_SUM.out.1", "AEC.in.3"]] + [["FLEX_IN.out.1", "USB_OUT.in.1"]]
+    errs = rules(audit.audit(d))
+    assert "AEC reference not connected" in errs
+    assert "a microphone reaches the far end without echo cancelling" in errs
+
+
+def test_wires_stored_either_way_round_are_followed():
+    d = conf_room(False)
+    d["wires"] = [[b, a] for a, b in d["wires"]]
+    assert "AEC reference is not the signal sent to the amp" in rules(audit.audit(d))
+
+
+def test_flex_channel_both_ways_and_idle_room():
+    d = conf_room(True)
+    d["components"][0]["pins"].append(pin("out", 3, "Channel 3"))
+    d["wires"].append(["FLEX_IN.out.3", "MIX.in.1"])
+    r = audit.audit(d, mode_states={"Mode Off": {"VOL.mute": True}, "Mode Meeting": {}}, idle_states=["Mode Off", "Mode Meeting"])
+    errs = {(f["rule"], f.get("state")) for f in r["findings"] if f["severity"] == "error"}
+    assert ("a Flex channel is used as an input and as an output", None) in errs
+    assert ("the room is not silent in its idle mode", "Mode Meeting") in errs
+    assert any(rule == "the far end hears the room in its idle mode" for rule, _ in errs)
+    assert not any(s == "Mode Off" and rule == "the room is not silent in its idle mode" for rule, s in errs)
+
+
+def test_reinforced_mics_are_checked_for_feedback_control_not_refused():
+    d = conf_room(True)
+    d["wires"].append(["FLEX_IN.out.2", "MIX.in.1"])
+    assert "microphone reaches the loudspeakers (feedback)" in rules(audit.audit(d))
+    r = audit.audit(d, {"reinforced_mics": ["FLEX_IN.out.2"]})
+    assert "microphone reaches the loudspeakers (feedback)" not in rules(r)
