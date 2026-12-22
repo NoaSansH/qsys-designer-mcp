@@ -146,7 +146,7 @@ def q_to_octaves(q: float) -> float:
 
 
 def fit(curve: dict, n_bands: int = 6, low: float = 60.0, high: float = HIGHEST, slope: float = 0.0,
-        spread: list[float] | None = None, max_boost: float = MAX_BOOST) -> dict:
+        spread: list[float] | None = None, max_boost: float = MAX_BOOST, max_cut: float = MAX_CUT) -> dict:
     """Peaking filters that bring the curve towards the target between low and high: the largest error first,
     each filter's gain and width then refined. Boost at most max_boost; narrow filters only below 300 Hz;
     where positions disagree by more than 3 dB (spread), the error isn't corrected."""
@@ -172,9 +172,9 @@ def fit(curve: dict, n_bands: int = 6, low: float = 60.0, high: float = HIGHEST,
         f0 = float(f[k])
         best = None
         for q in ([0.7, 1.4, 2.8, 4.3, 6.0, 8.0] if f0 < NARROW_BELOW else [0.5, 0.7, 1.0, 1.4]):
-            g0 = float(np.clip(-resid[k], MAX_CUT, max_boost))
+            g0 = float(np.clip(-resid[k], max_cut, max_boost))
             for g in (g0 * s for s in (1.15, 1.0, 0.85, 0.7, 0.5)):
-                g = float(np.clip(g, MAX_CUT, max_boost))
+                g = float(np.clip(g, max_cut, max_boost))
                 shape = peaking_db(f, f0, g, q)
                 if np.max((eq + shape)[sel]) > max_boost + 0.05:   # the whole EQ never boosts more than that
                     continue
@@ -228,9 +228,11 @@ def save(path: str, session: dict) -> None:
     os.replace(tmp, path)
 
 
-def grid(width_m: float, depth_m: float, count: int = 6, margin_m: float = 1.0) -> list[dict]:
-    """Measurement positions spread over a zone (metres from its front-left corner), off the walls and
-    staggered so no two share a row and a column."""
+def grid(width_m: float, depth_m: float, count: int = 6, margin_m: float = 1.0,
+         speakers: list[dict] | None = None, keep_away_m: float = 1.5) -> list[dict]:
+    """Measurement positions spread over a zone (metres from its front-left corner, the front being the
+    screen's wall), off the walls, staggered so no two share a row and a column, and at least keep_away_m
+    from each speaker ({"x_m", "y_m"}): right next to one, the mic hears the speaker, not the room."""
     cols = max(1, round(math.sqrt(count * width_m / max(depth_m, 0.1))))
     rows = max(1, math.ceil(count / cols))
     out = []
@@ -240,6 +242,15 @@ def grid(width_m: float, depth_m: float, count: int = 6, margin_m: float = 1.0) 
                 break
             x = margin_m + (width_m - 2 * margin_m) * (c + 0.5 + (0.25 if r % 2 else -0.25) / cols) / cols
             y = margin_m + (depth_m - 2 * margin_m) * (r + 0.5) / rows
+            for sp in speakers or []:
+                dx, dy = x - sp["x_m"], y - sp["y_m"]
+                d = math.hypot(dx, dy)
+                if d < keep_away_m:
+                    if d < 0.01:
+                        dx, dy, d = 0.0, 1.0, 1.0
+                    x, y = sp["x_m"] + dx / d * keep_away_m, sp["y_m"] + dy / d * keep_away_m
+            x = min(max(x, margin_m * 0.6), width_m - margin_m * 0.6)
+            y = min(max(y, margin_m * 0.6), depth_m - margin_m * 0.6)
             out.append({"name": f"P{len(out) + 1}", "x_m": round(x, 2), "y_m": round(y, 2)})
     return out
 
@@ -261,6 +272,126 @@ def play_record(signal, output: int | str | None = None, input_: int | str | Non
     rec = sd.playrec(x, samplerate=fs, channels=1, device=(input_, output), dtype="float32")
     sd.wait()
     return rec[:, 0]
+
+
+def play(signal, output: int | str | None = None, fs: int = FS) -> None:
+    """Play only (the mic is a phone recording on its own)."""
+    import sounddevice as sd
+    sd.play(np.asarray(signal, dtype="float32"), samplerate=fs, device=output)
+    sd.wait()
+
+
+def train(sweep_signal, repeats: int = 3, gap_s: float = 2.0, lead_s: float = 3.0, fs: int = FS):
+    """`lead_s` of silence (the room's noise, for the signal-to-noise check), then the sweep `repeats` times
+    with gaps for the room's decay: what the phone records."""
+    _need_numpy()
+    gap = np.zeros(int(gap_s * fs))
+    parts = [np.zeros(int(lead_s * fs))]
+    for _ in range(repeats):
+        parts += [sweep_signal, gap]
+    return np.concatenate(parts)
+
+
+# ---- a recording made by a phone (or any recorder): read, resample, find the sweeps ----------------------
+
+PHONE_BAND = (100.0, 8000.0)       # Hz: where a phone's mic, uncalibrated, is trusted for an EQ
+
+
+def read_audio(path: str) -> tuple:
+    """(mono samples as float, sample rate) from a WAV file (any recorder), or from m4a / caf / mp3 / aac
+    (iPhone Voice Memos...) when PyAV is installed (pip install qsys-designer-mcp[measure])."""
+    _need_numpy()
+    if path.lower().endswith(".wav"):
+        import wave
+        with wave.open(path, "rb") as w:
+            ch, width, fs, n = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+            raw = w.readframes(n)
+        if width == 2:
+            x = np.frombuffer(raw, "<i2").astype(float) / 32768
+        elif width == 3:
+            b = np.frombuffer(raw, np.uint8).reshape(-1, 3).astype(np.int32)
+            x = ((b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16)) << 8 >> 8).astype(float) / 8388608
+        elif width == 4:
+            x = np.frombuffer(raw, "<i4").astype(float) / 2147483648
+        else:
+            raise ValueError(f"{path}: {8 * width}-bit WAV not supported")
+        return x.reshape(-1, ch).mean(axis=1), fs
+    try:
+        import av
+    except ImportError:
+        raise ValueError(f"{path}: only WAV can be read without PyAV; pip install qsys-designer-mcp[measure], "
+                         "or share the recording as WAV") from None
+    with av.open(path) as f:
+        stream = f.audio.streams[0] if hasattr(f, "audio") else f.streams.audio[0]
+        fs = stream.rate
+        chunks = []
+        for frame in f.decode(stream):
+            a = frame.to_ndarray().astype(float)
+            if a.ndim == 2 and frame.format.is_planar:
+                a = a.mean(axis=0)
+            elif a.ndim == 2:
+                a = a.reshape(-1, len(frame.layout.channels)).mean(axis=1)
+            if frame.format.name.startswith("s16"):
+                a = a / 32768
+            elif frame.format.name.startswith("s32"):
+                a = a / 2147483648
+            chunks.append(a.ravel())
+    return np.concatenate(chunks), fs
+
+
+def resample(x, fs_in: int, fs_out: int = FS):
+    """Band-limited resampling (FFT), enough for a measurement up to fs/2 of the lower rate."""
+    _need_numpy()
+    if fs_in == fs_out:
+        return np.asarray(x, dtype=float)
+    n_out = int(round(len(x) * fs_out / fs_in))
+    spec = np.fft.rfft(x)
+    out = np.zeros(n_out // 2 + 1, dtype=complex)
+    k = min(len(spec), len(out))
+    out[:k] = spec[:k]
+    return np.fft.irfft(out, n_out) * (n_out / len(x))
+
+
+def impulses(recorded, inverse, expected: int, sweep_len: int, fs: int = FS) -> list:
+    """The impulse responses of the sweeps found in a long recording (one per take), in time order."""
+    _need_numpy()
+    n = len(recorded) + len(inverse)
+    nfft = 1 << (n - 1).bit_length()
+    full = np.fft.irfft(np.fft.rfft(recorded, nfft) * np.fft.rfft(inverse, nfft), nfft)[:n]
+    env = np.abs(full)
+    found, work = [], env.copy()
+    for _ in range(expected):
+        k = int(np.argmax(work))
+        if not found or work[k] > 0.3 * env[found[0]]:
+            found.append(k)
+        work[max(0, k - sweep_len // 2):k + sweep_len // 2] = 0
+    pre, post = int(0.005 * fs), int(0.5 * fs)
+    return [full[max(0, k - pre):k + post] for k in sorted(found)]
+
+
+def from_recording(path: str, level_db: float, seconds: float, repeats: int, lead_s: float = 3.0) -> dict:
+    """A position's curve from a phone recording of train(): each take deconvolved, the takes power-averaged;
+    with the recording's quality (clipping, signal-to-noise against the lead silence, takes found, how much the
+    takes differ: a phone's automatic gain shows there)."""
+    x, fs = read_audio(path)
+    x = resample(x, fs)
+    sweep_signal, inverse = sweep(seconds, level_db=level_db)
+    irs = impulses(x, inverse, repeats, len(sweep_signal))
+    curves = [response(ir) for ir in irs]
+    peak = float(np.max(np.abs(x))) if len(x) else 0.0
+    start = max(0, int(np.argmax(np.abs(x) > 0.5 * peak)) - int(0.5 * FS)) if peak else 0
+    quiet = x[:min(int(lead_s * 0.8 * FS), start)] if start > FS // 4 else None
+    q = quality(x[start:], quiet)
+    q.update({"sample_rate": fs, "takes": len(curves)})
+    if not curves:
+        return {"quality": q}
+    db = np.array([c["db"] for c in curves])
+    avg = 10 * np.log10(np.mean(10 ** (db / 10), axis=0))
+    f = np.array(curves[0]["freqs"])
+    band = (f >= PHONE_BAND[0]) & (f <= PHONE_BAND[1])
+    if len(curves) > 1:
+        q["takes_differ_db"] = round(float(np.max(np.std(db - db[:, [int(np.argmin(abs(f - 1000)))]], axis=0)[band])), 1)
+    return {"curve": {"freqs": curves[0]["freqs"], "db": [round(float(v), 2) for v in avg]}, "quality": q}
 
 
 def load_calibration(path: str) -> dict:

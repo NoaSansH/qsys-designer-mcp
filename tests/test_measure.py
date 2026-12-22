@@ -112,3 +112,40 @@ def test_page_shows_positions_and_curves():
     html = measure.page(s)
     assert "Salle &lt;A&gt;" in html and html.count('class="done"') == 2 and html.count('class="todo"') == 2
     assert 'class="avg"' in html and 'class="pred"' in html and "<table>" in html
+
+
+def test_a_phone_recording_gives_the_rooms_curve(tmp_path):
+    """The PC plays silence then three sweeps; a phone records them at 44.1 kHz, starting a little before,
+    with noise: the import finds the three takes and the room's mode."""
+    import wave
+    sw, _ = measure.sweep(4.0, level_db=-30)
+    played = measure.train(sw, repeats=3)
+    heard = room(played, [(125, 8, 4), (2500, -5, 1.0)])
+    heard = np.concatenate([np.random.default_rng(2).normal(0, 1e-4, 30000), heard])   # recording started early
+    phone = measure.resample(heard, measure.FS, 44100)
+    f = tmp_path / "P1.wav"
+    with wave.open(str(f), "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(44100)
+        w.writeframes((np.clip(phone * 6, -1, 1) * 32767).astype("<i2").tobytes())   # the phone's own gain
+    out = measure.from_recording(str(f), -30, 4.0, 3)
+    q, c = out["quality"], out["curve"]
+    assert q["takes"] == 3 and not q["clipped"] and q["snr_db"] > 30 and q["takes_differ_db"] < 1
+    freqs, db = np.array(c["freqs"]), np.array(c["db"])
+    ref = db[np.argmin(abs(freqs - 1000))]
+    assert 6 < db[np.argmin(abs(freqs - 125))] - ref < 10
+    assert -7 < db[np.argmin(abs(freqs - 2500))] - ref < -3
+
+
+def test_phone_limits_keep_corrections_gentle():
+    c, _ = curve_at([(125, 12, 4)])
+    fit = measure.fit(c, low=100, high=8000, max_boost=2, max_cut=-8)
+    assert all(-8 <= x["gain"] <= 2 for x in fit["filters"])
+    assert all(100 <= x["frequency"] <= 8000 for x in fit["filters"])
+
+
+def test_grid_keeps_away_from_the_speakers():
+    import math
+    spk = [{"x_m": 3.0, "y_m": 2.0}, {"x_m": 7.0, "y_m": 2.0}]
+    pts = measure.grid(10, 8, 6, speakers=spk)
+    assert all(math.hypot(p["x_m"] - s["x_m"], p["y_m"] - s["y_m"]) >= 1.49 for p in pts for s in spk)
+    assert all(0 < p["x_m"] < 10 and 0 < p["y_m"] < 8 for p in pts)
