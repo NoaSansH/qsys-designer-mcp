@@ -198,12 +198,21 @@ def auto_layout(spec: dict, sizes: dict | None = None) -> dict:
         if movable:
             names = [c["name"] for c in movable]
             col = _columns(names, links)
+            zone_of = {c["name"]: c.get("zone", "") for c in movable}
+            # a tap that feeds nothing (a meter, a recorder send) sits under its source, in the same zone;
+            # outputs (Core I/O, devices: inventory blocks) keep their own column at the end of the chain
+            inventory = {c["name"] for c in movable if c.get("inventory")}
+            for n in (n for n in names if n not in inventory):
+                feeders = {a for a, b in links if b == n and a in col}
+                if len(feeders) == 1 and not any(a == n for a, b in links):
+                    (src,) = feeders
+                    if zone_of[src] == zone_of[n]:
+                        col[n] = col[src]
             last = max(col.values())
             for c in movable:   # controllers with nothing wired go last, beside the control blocks
                 if "_ctrl" in c and not c.get("zone"):
                     col[c["name"]] = last
             by_name = {c["name"]: c for c in movable}
-            zone_of = {n: by_name[n].get("zone", "") for n in names}
             # column widths and x, shared by every zone of the page
             width = defaultdict(float)
             for n in names:
@@ -220,9 +229,12 @@ def auto_layout(spec: dict, sizes: dict | None = None) -> dict:
             band = {z: (min(col[n] for n in ns), max(col[n] for n in ns)) for z, ns in members.items()}
             placed = []   # (first col, last col, bottom y)
             row_of = {}
-            # reading order: spec["zones"] order, then first appearance; blocks without a zone first
+            # reading order: spec["zones"] order, then first appearance; blocks without a zone first,
+            # zones with no audio (control, scripts) after the signal chain
             seen = list(zones_style) + [zone_of[n] for n in names]
-            order = sorted(members, key=lambda z: (z != "", seen.index(z) if z in seen else 0))
+            wired = {x for link in links for x in link}
+            order = sorted(members, key=lambda z: (z != "", not any(n in wired for n in members[z]),
+                                                   seen.index(z) if z in seen else 0))
             for z in order:
                 c1, c2 = band[z]
                 top = max([b for a1, a2, b in placed if not (a2 < c1 or c2 < a1)] + [y0])
@@ -237,7 +249,7 @@ def auto_layout(spec: dict, sizes: dict | None = None) -> dict:
                         c = by_name[n]
                         c["x"], c["y"] = xs[k], y
                         row_of[n] = i
-                        y += c["_h"] + (_note_h(c) + 6 if "note" in c else 0) + row_gap
+                        y += c["_h"] + (_note_h(c, max(c["_w"], note_w)) + 6 if "note" in c else 0) + row_gap
                     bottom = max(bottom, y)
                 if z:
                     x1, x2 = xs[c1] - pad, xs[c2] + width[c2] + pad
@@ -252,7 +264,7 @@ def auto_layout(spec: dict, sizes: dict | None = None) -> dict:
         for c in comps:
             if "note" in c and "x" in c:
                 graphics.append({"type": "text", "text": c["note"], "x": c["x"], "y": c["y"] + c["_h"] + 4,
-                                 "w": max(c["_w"], note_w), "h": _note_h(c), "font_size": 8.5, "align": "Left",
+                                 "w": max(c["_w"], note_w), "h": _note_h(c, max(c["_w"], note_w)), "font_size": 8.5, "align": "Left",
                                  "fill": NOTE_FILL, "z": -10, "page": page})
     for c in ctrls:
         c["_ctrl"]["x"], c["_ctrl"]["y"] = c["x"], c["y"]
@@ -267,5 +279,15 @@ def auto_layout(spec: dict, sizes: dict | None = None) -> dict:
     return spec
 
 
-def _note_h(c: dict) -> float:
-    return 6 + 11 * (c["note"].count("\n") + 1)
+NOTE_CHAR_W = 4.9   # average width of a character at the notes' 8.5 pt
+
+
+def _note_lines(c: dict, width: float) -> int:
+    per_line = max(8, int((width - 8) / NOTE_CHAR_W))
+    return sum(max(1, -(-len(line) // per_line)) for line in c["note"].split("\n"))
+
+
+def _note_h(c: dict, width: float | None = None) -> float:
+    """Height of a note, wrapped to its width as Designer wraps it."""
+    width = width or max(c.get("_w", 0), 130)
+    return 6 + 11 * _note_lines(c, width)
