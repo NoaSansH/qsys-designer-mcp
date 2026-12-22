@@ -148,3 +148,17 @@ def test_edit_validates_remove_ops(tmp_path):
         designs.edit(str(f), [{"op": "remove_inventory"}, {"op": "remove_snapshot_bank", "name": ""}])
     text = str(e.value)
     assert "ops[0]: remove_inventory needs `item`" in text and "ops[1]: remove_snapshot_bank needs `name`" in text
+
+
+def test_never_falls_back_to_the_users_window(monkeypatch, launched):
+    """If the design the tools opened is closed under them, they stop instead of acting on another Designer."""
+    class Gone(FakeWindow):
+        handle = 0
+    users = FakeWindow("EPFL - Q-SYS Designer [10.5.0]", 2)
+    monkeypatch.setattr(app, "_designer_windows", lambda: [users])
+    monkeypatch.setattr(app.ctypes, "windll", type("W", (), {"user32": type("U", (), {"IsWindow": staticmethod(lambda h: False)})}), raising=False)
+    d = mine(1)
+    d._win, d._mine_pid = Gone("Ours - Q-SYS Designer [10.5.0]", 1), 1
+    with pytest.raises(app.AppError, match="closed by someone else"):
+        d.window()
+    assert d.window() is users          # once reported, a later explicit call may look at what is open

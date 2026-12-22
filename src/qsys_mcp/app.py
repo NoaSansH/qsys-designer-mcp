@@ -96,6 +96,7 @@ def _invoke(el) -> None:
 class Designer:
     def __init__(self) -> None:
         self._win = None
+        self._mine_pid: int | None = None     # set while self._win is a window the tools opened
         self._launched: set[int] = _load_launched()
 
     # ---- whose windows ---------------------------------------------------------------
@@ -129,11 +130,17 @@ class Designer:
                     return w
             except Exception:
                 pass
+            if self._mine_pid is not None:
+                # the design the tools opened went away under them: never carry on in someone else's window
+                self._win = self._mine_pid = None
+                raise AppError("The Designer window these tools opened was closed by someone else; "
+                               "nothing was done in any other Designer. Open the design again.")
         wins = _designer_windows()
         if not wins:
             raise AppError("Q-SYS Designer is not running. Use open_design to open a file.")
         mine = [w for w in wins if self._mine(w)]
         self._win = (mine or wins)[0]
+        self._mine_pid = self._win.process_id() if mine else None
         return self._win
 
     def status(self) -> dict:
@@ -167,7 +174,7 @@ class Designer:
                            ". Save them in Designer first, or pass discard_changes=True if they don't matter.")
         closed = [self._close_instance(w, discard_changes) for w in wins]
         self._forget(w.process_id() for w in wins)
-        self._win = None
+        self._win = self._mine_pid = None
         return closed
 
     def _close_instance(self, w, discard_changes: bool) -> str:
@@ -232,7 +239,7 @@ class Designer:
                 m = TITLE_RE.match(w.window_text())
                 if m and m["design"].rstrip("*") == want and w.process_id() not in before:
                     self._remember(w.process_id())
-                    self._win = w
+                    self._win, self._mine_pid = w, w.process_id()
                     time.sleep(2)  # let the schematic finish loading
                     return {"opened": p, "designer": inst.version, "closed": closed, "dialogs": self.dialogs(),
                             "title": w.window_text()}
