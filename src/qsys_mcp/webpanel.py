@@ -34,12 +34,14 @@ WORDS = {
            "mic_muted": "Micros coupés · toucher pour ouvrir", "mic_live": "Micros ouverts · toucher pour couper",
            "mic_idle": "Micros coupés, salle éteinte", "up": "Monter", "down": "Baisser",
            "connecting": "Connexion au Core…", "offline": "Core injoignable, nouvel essai…", "demo": "Démo (sans Core)",
-           "auth": "Accès refusé : vérifiez le jeton (key=…)"},
+           "auth": "Accès refusé : vérifiez le jeton (key=…)",
+           "walls": "Cloisons", "switches": "Commandes", "devices": "Équipements", "follow": "Suivi caméra"},
     "en": {"modes": "Room mode", "sources": "Source", "volume": "Volume", "mute": "Mute", "muted": "Muted",
            "mic_muted": "Mics muted · tap to open", "mic_live": "Mics live · tap to mute",
            "mic_idle": "Mics muted, room off", "up": "Raise", "down": "Lower",
            "connecting": "Connecting to the Core…", "offline": "Core unreachable, retrying…", "demo": "Demo (no Core)",
-           "auth": "Access denied: check the token (key=…)"},
+           "auth": "Access denied: check the token (key=…)",
+           "walls": "Walls", "switches": "Controls", "devices": "Equipment", "follow": "Camera follow"},
 }
 
 
@@ -80,6 +82,16 @@ def page_config(cfg: dict, component: str = "ROOM_CONTROL", lang: str | None = N
            "sources": [{"label": c["label"], "control": f"Source_{i}", "icon": _icon(c["label"])}
                        for i, c in enumerate((s.get("sources") or {}).get("choices", []), 1)],
            "mic": bool(s.get("mic_mute")), "ready": s["texts"]["ready"], "idle_mic": s["texts"]["idle_mic"]}
+    words = out["words"]
+    momentary = {sw["name"] for sw in cfg.get("switches", []) if sw.get("momentary")}
+    extras = [(words["walls"], [{"label": w["name"], "control": w["button"], "icon": "wall"}
+                                for w in (s.get("partitions") or {}).get("walls", [])]),
+              (words["switches"], [{"label": x["name"], "control": x["button"], "icon": _icon(x["name"]),
+                                    "momentary": x["name"] in momentary} for x in s.get("switches", [])]
+               + ([{"label": words["follow"], "control": "CameraFollow", "icon": "dot"}] if s.get("camera_follow") else [])),
+              (words["devices"], [{"label": d["name"], "control": d["power"], "status": d["status"], "icon": "power"}
+                                  for d in s.get("devices", [])])]
+    out["extras"] = [{"title": t, "items": items} for t, items in extras if items]
     return out
 
 
@@ -87,6 +99,8 @@ def controls(cfg: dict) -> list[str]:
     """Every control the page reads or writes on the logic."""
     p = page_config(cfg)
     names = ["Mode", "Status"] + [m["control"] for m in p["modes"]] + [s["control"] for s in p["sources"]]
+    for sec in p["extras"]:
+        names += [x["control"] for x in sec["items"]] + [x["status"] for x in sec["items"] if x.get("status")]
     for v in p["volumes"]:
         names += [v["control"], v["up"], v["down"], v["mute"]]
     return names + (["MicMute"] if p["mic"] else [])
@@ -137,6 +151,7 @@ h1{margin:0;font-size:clamp(24px,3.2vw,34px);font-weight:650;letter-spacing:-.4p
 main{flex:1;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:clamp(14px,2.4vw,24px);min-height:0}
 .col{display:flex;flex-direction:column;gap:clamp(14px,2.4vw,24px);min-width:0}
 h2{margin:0 0 12px;font-size:13px;font-weight:650;letter-spacing:1.4px;text-transform:uppercase;color:var(--dim)}
+.src small.dev{display:block;font-size:12px;color:var(--dim);font-weight:500}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px}
 .mode{min-height:clamp(120px,19vh,170px);padding:20px;border-radius:var(--r);border:2px solid var(--line);background:var(--card);display:flex;flex-direction:column;justify-content:space-between;align-items:flex-start;gap:14px;text-align:left;transition:all .18s ease}
 .mode .ic{width:52px;height:52px;border-radius:16px;background:var(--raised);display:grid;place-items:center;color:var(--dim)}
@@ -193,6 +208,7 @@ footer{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;font-s
       <section><h2 id="t-modes"></h2><div class="grid" id="modes"></div></section>
       <section id="sec-src" class="need-on" hidden><h2 id="t-src"></h2><div class="grid" id="sources"></div></section>
       <button type="button" class="mic" id="mic" hidden></button>
+      <div id="extras" class="col"></div>
     </div>
     <aside id="sec-vol" class="need-on" hidden><h2 id="t-vol"></h2><div class="vols" id="vols"></div></aside>
   </main>
@@ -237,6 +253,21 @@ const srcBtns = R.sources.map((s) => {
   b.innerHTML = '<span class="ic">' + svg(s.icon, 24) + "</span>"; b.append(el("span", null, s.label));
   b.addEventListener("click", () => send(s.control, 1)); $("sources").append(b); return b;
 });
+const extraUi = [];
+R.extras.forEach((sec) => {
+  const box = el("section", "need-on"), grid = el("div", "grid");
+  box.append(el("h2", null, sec.title), grid); $("extras").append(box);
+  sec.items.forEach((x) => {
+    const b = el("button", "src"); b.type = "button";
+    b.innerHTML = '<span class="ic">' + svg(x.icon, 24) + "</span>"; b.append(el("span", null, x.label));
+    const st = x.status ? el("small", "dev") : null; if (st) b.append(st);
+    if (x.momentary) {          // held down: the call is open while the finger stays on it
+      b.addEventListener("pointerdown", () => send(x.control, 1));
+      ["pointerup", "pointerleave", "pointercancel"].forEach((e) => b.addEventListener(e, () => { if (S[x.control] && S[x.control].Bool) send(x.control, 0); }));
+    } else b.addEventListener("click", () => send(x.control, (S[x.control] && S[x.control].Bool) ? 0 : 1));
+    grid.append(b); extraUi.push({ x, b, st });
+  });
+});
 $("sec-src").hidden = !R.sources.length; $("sec-vol").hidden = !R.volumes.length; $("mic").hidden = !R.mic;
 $("mic").addEventListener("click", () => send("MicMute", (S.MicMute && S.MicMute.Bool) ? 0 : 1));
 const volUi = R.volumes.map((v, i) => {
@@ -278,6 +309,10 @@ function render() {
     u.mute.setAttribute("aria-pressed", muted ? "true" : "false"); u.mute.textContent = muted ? W.muted : W.mute;
     [u.range, u.up, u.down, u.mute].forEach((x) => { x.disabled = idle; });
   });
+  extraUi.forEach((u) => {
+    u.b.setAttribute("aria-pressed", get(u.x.control).Bool ? "true" : "false");
+    if (u.st) u.st.textContent = get(u.x.status).String || "";
+  });
   $("status").textContent = get("Status").String || "";
 }
 function changed(name, c) { S[name] = { Value: c.Value, String: c.String, Bool: c.Value != null ? Number(c.Value) !== 0 : !!c.Bool }; }
@@ -306,6 +341,7 @@ function demo() {
     const m = R.modes.find((x) => x.control === n);
     if (m) apply(m.name);
     else if (n === "MicMute") { if (idle()) set("Status", 0, R.idle_mic); else set("MicMute", v); }
+    else if (R.extras.some((sec) => sec.items.some((x) => x.control === n))) set(n, v);
     else if (!idle()) {
       R.sources.forEach((s) => { if (s.control === n) R.sources.forEach((o) => set(o.control, o === s ? 1 : 0)); });
       R.volumes.forEach((x) => {
@@ -325,7 +361,8 @@ function connect() {
   const scheme = Q.get("tls") === "0" ? "ws" : "wss";
   const url = /^wss?:\/\//.test(host) ? host + "/qrc-public-api/v0" : scheme + "://" + host + "/qrc-public-api/v0";
   const names = ["Mode", "Status"].concat(R.modes.map((m) => m.control), R.sources.map((s) => s.control),
-    R.mic ? ["MicMute"] : [], ...R.volumes.map((v) => [v.control, v.mute]));
+    R.mic ? ["MicMute"] : [], ...R.volumes.map((v) => [v.control, v.mute]),
+    ...R.extras.map((sec) => sec.items.flatMap((x) => x.status ? [x.control, x.status] : [x.control])));
   let ws, id = 0, pending = {}, timers = [], delay = 1000;
   const rpc = (method, params) => new Promise((ok, ko) => {
     if (!ws || ws.readyState !== 1) return ko(new Error("closed"));

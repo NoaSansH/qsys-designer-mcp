@@ -39,7 +39,8 @@
    "fill": "#40FB8C00"
   },
   "REFERENCE": {
-   "fill": "#40FFB300"
+   "fill": "#40FFB300",
+   "text": "After LIM: exactly what the amp gets"
   },
   "TO PC": {
    "fill": "#408E24AA"
@@ -334,14 +335,16 @@
    "Spk R"
   ],
   [
-   "REF_SUM.out.1",
-   "AEC.in.Reference",
-   "AEC ref"
-  ],
-  [
    "MIX.out.3",
    "USB_OUT.in.1",
    "To PC"
+  ]
+ ],
+ "signals": [
+  [
+   "REF_SUM.out.1",
+   "AEC.in.Reference",
+   "AEC ref"
   ]
  ]
 }

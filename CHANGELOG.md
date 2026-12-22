@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.10.0 (2026-12-22)
+
+- **Readable schematics**: the signal reads left to right; taps such as the AEC reference sit under the block they come from, and in the meeting rooms the reference visibly leaves the limiter (joined by signal name, no wire back across the page). Notes are sized for their text.
+- **New rooms in `room_from_brief`**: `divisible` from 2 to 8 rooms with movable walls (buttons, or GPIO sensors), each group of joined rooms hearing its leader's source at one volume; `paging` (1 to 8 zones, music ducked under a page, page buttons for all zones or one); `training` (1 to 6 mics, an AEC each, camera following whoever speaks).
+- **Room script**: free buttons (`switches`, toggle or held), movable walls (`partitions`), equipment over TCP (`devices`: PJLink, Samsung MDC, Sony Bravia, Extron SIS, VISCA, raw), with power and input per mode, reconnection and status on the panels; camera following (`camera_follow`). The UCI and HTML5 panels get a "Commandes" page for them. All of it tested in the Lua bench, binary protocols included.
+- **Assisted EQ** (tool set `measure`, `pip install qsys-designer-mcp[measure]`): sweep and deconvolution, 1/6-octave smoothing (finer under 300 Hz), multi-position power average with outliers flagged, a target (flat or tilted), peaking filters fitted within guard rails, written into the zone's parametric EQ over QRC with the previous values kept for `eq_revert`; levels start at -40 dBFS and never exceed -10 dBFS, clipped or noisy takes are refused; a page follows the session on a phone. Curves from Smaart, REW or a phone app can be added instead.
+- **`site_check`**: on the real Core, Flex outputs enabled, every I/O meter listened to (silent, ok, hot, clipping), every mode pressed and read back.
+- **`crestron_plan`**: the QscQsys modules and joins for a design, as JSON or Markdown; `room_logic` `"crestron": true` opens its blocks to QRC.
+- Two Claude sessions on the same PC no longer close each other's Designer windows: each Designer the tools launch is remembered with the server that launched it, and only taken over once that server has stopped.
+- Fixed after the trial in Designer 10.5: the training room missed its USB speakerphone bridge; pressing the active mode of a divisible room again now puts its walls back; the paging room's default levels were too low at the speakers (-47 dBFS); a device's status reads "hors ligne" until it answers.
+- `audit_design` no longer takes the `feedback_breaker` block (a wiring-loop breaker) for feedback control.
+
 ## 0.9.0 (2026-12-21)
 
 - **The tools never close a Designer you opened.** `open_design`, `emulate_design`, `deliver_design` and the calibration tools only close the Designer windows they started (remembered across restarts), even when they discard their own test copy's changes; before, they closed every Designer, and an unsaved design could be lost. `close_design(include_others=True)` closes the others when you ask. They stop if your Designer is emulating.

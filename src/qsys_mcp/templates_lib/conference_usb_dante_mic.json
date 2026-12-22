@@ -54,7 +54,8 @@
    "fill": "#40FB8C00"
   },
   "REFERENCE": {
-   "fill": "#40FFB300"
+   "fill": "#40FFB300",
+   "text": "After LIM: exactly what the amp gets"
   },
   "TO PC": {
    "fill": "#408E24AA"

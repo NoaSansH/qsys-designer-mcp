@@ -27,9 +27,13 @@ An MCP server that lets Claude, or any other MCP client, build Q-SYS designs. Yo
 - **Edit a saved design** operation by operation (`edit_design`): move, rewire, set a value or a plugin's IP, add or remove blocks, without rebuilding and without losing snapshot contents.
 - **Read any design back,** including ones it didn't build: components, properties, stored values, pins, wires and UCIs, and what each snapshot sets (`read_snapshots`), straight from the file without emulation.
 - **Check signal flow statically** over the real wiring, for example "mic 1 reaches the USB send", "the laptop never reaches the far end", "the echo canceller's reference carries the far end", or "no unconnected pins".
-- **A whole room from a brief** (`room_from_brief`): meeting room (Teams/Zoom), divisible room or auditorium, from `{"type": "meeting", "name": "Salle Léman"}` up: audio from the verified templates, the room script and its panel, as a short spec to adapt and deliver.
+- **A whole room from a brief** (`room_from_brief`): meeting room (Teams/Zoom), divisible room (2 to 8 rooms, movable walls with or without sensors), auditorium, multi-zone sound with paging, or training room whose camera follows whoever speaks, from `{"type": "meeting", "name": "Salle Léman"}` up: audio from the verified templates, the room script and its panel, as a short spec to adapt and deliver.
 - **Deliver a design proven to work** (`deliver_design`): build, then check, audit, bindings, panel lint, Designer's Check Design, emulation, stored values and a scenario per mode, in one call, with a verdict and what to fix.
 - **A standard room script** (`make_room_logic`, or `room_logic` in a spec): modes, volumes, mic mute with Teams/Zoom sync, sources and an idle mode, in one Text Controller whose Lua has five commented sections; only the settings table changes from room to room, and it is tested in the Lua bench.
+- **Drive the room's equipment from the room script**: displays and projectors (PJLink, Samsung MDC, Sony Bravia), Extron switchers, VISCA cameras or any TCP device, switched on and set to the right input by each mode, with their state on the panel; free buttons and movable walls too.
+- **Assisted EQ** (`eq_session`, `eq_measure`, `eq_fit`, `eq_apply`, `eq_revert`, `eq_page`): a sweep from the PC into Q-SYS, a measurement mic walked over several positions, the positions averaged and outliers shown, then a correction in the zone's parametric EQ within safe limits (cuts first, boost ≤ 3 dB, narrow filters only for room modes); the EQ's previous values are kept for `eq_revert`. A page shows the positions and curves on a phone while walking a big room. Needs `pip install qsys-designer-mcp[measure]`.
+- **Check on site** (`site_check`): on the real Core, what emulation can't show: Flex outputs enabled, levels heard on every input and output while someone talks and plays (silent, ok, hot, clipping), and every mode pressed and read back.
+- **Crestron bridge** (`crestron_plan`): the QscQsys modules and joins a Crestron program needs for a Q-SYS design (faders, mutes, modes, sources, walls), and the Script Access the blocks need.
 - **HTML5 touch panels** (`make_room_web`): one offline page that drives the room script over QRWC, the Core's WebSocket API (Designer 10+), on any tablet, touch screen or phone; `?demo=1` shows it without a Core.
 - **Good-looking touch panels** (`make_room_panel`, or `room_panel` in a spec): three themes, the usual touch screen sizes and portrait, bound only to the room script's controls, checked by `lint_uci` (overlaps, off-screen, finger size, text that doesn't fit, contrast) and drawn by `preview_panel`.
 - **Generate the users' UCI** (`make_room_uci`): room modes, volume, mic mute, camera presets and privacy, page tabs and a logo, found in the design or named in `roles`.
@@ -93,7 +97,7 @@ Then point your client at the `qsys-designer-mcp` command that pip installs. Any
 | `QSYS_DESIGNER_DIR` | Use this Designer folder instead of picking one automatically |
 | `QSYS_QRC_HOST`, `QSYS_QRC_PORT` | Where QRC is (default `127.0.0.1:1710`, i.e. Designer's emulator) |
 | `QSYS_QRC_USER`, `QSYS_QRC_PASSWORD` | For a Core with access control turned on |
-| `QSYS_MCP_TOOLSETS` | Only expose these tool sets, comma-separated: `design`, `designer`, `lua`, `live`, `core` (default: all). Fewer tools help the model pick the right one, e.g. `design,live` to work on files and a running system only |
+| `QSYS_MCP_TOOLSETS` | Only expose these tool sets, comma-separated: `design`, `designer`, `lua`, `live`, `core`, `measure` (default: all). Fewer tools help the model pick the right one, e.g. `design,live` to work on files and a running system only |
 | `QSYS_MCP_CACHE` | Where the compiled helper, measured positions and test copies go (default `%LOCALAPPDATA%\qsys-designer-mcp`) |
 
 ## Using it
@@ -166,9 +170,10 @@ Because it relies on undocumented internals, any Designer update could break it.
 | Document | `document_design`, `compare_designs`, `make_test_uci`, `make_room_uci`, `preview_design` |
 | Run (`designer`, with calibration, snapshots and scenarios) | `run_scenario`, `designer_status`, `open_design`, `close_design`, `emulate_design`, `stop_emulation`, `list_dialogs`, `dialog_button`, `screenshot` |
 | Stored values and snapshots | `calibrate_values`, `record_snapshots` |
-| Real Core | `find_cores`, `compare_with_core`, `pull_core_snapshots`, `save_snapshot_live`, `send_to_core`, `load_from_core` |
+| Real Core | `site_check`, `crestron_plan`, `find_cores`, `compare_with_core`, `pull_core_snapshots`, `save_snapshot_live`, `send_to_core`, `load_from_core` |
 | Runtime (QRC) | `qrc_connect`, `qrc_disconnect`, `qrc_status`, `qrc_list_components`, `qrc_get`, `qrc_set`, `qrc_mixer`, `qrc_snapshot`, `qrc_watch` |
 | Lua | `lua_check`, `lua_test`, `new_plugin` |
+| Assisted EQ (`measure`) | `eq_session`, `eq_audio_devices`, `eq_measure`, `eq_add_curve`, `eq_fit`, `eq_page`, `eq_apply`, `eq_revert` |
 
 There are three resources, `qsys://spec-format`, `qsys://lua-api` and `qsys://design-guide`, plus a `review_design` prompt.
 

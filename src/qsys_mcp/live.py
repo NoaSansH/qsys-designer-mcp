@@ -128,3 +128,123 @@ async def pull_snapshots(qrc: QrcClient, design: dict, banks: list[str] | None =
                 await qrc.set(comp, name, _live_value(r, kinds.get((comp, name))))
         out[b["name"]] = result
     return out
+
+
+# ---- on site: the real Core against its design -------------------------------------------------------
+
+IO_HARDWARE = re.compile(r"(flex_output_enable|phantom|preamp|mic_gain|input_gain|_pad\b|max_level|sensitivity)", re.I)
+METER = re.compile(r"(meter|level|peak|rms)", re.I)
+SILENT, HOT, CLIP = -60.0, -6.0, -1.0
+
+
+def _io_names(design: dict) -> list[str]:
+    from qsys_mcp import delivery
+    return [c["name"] for c in design["components"]
+            if c.get("inventory") or delivery.IO_CLASSES.match(c.get("class") or "")]
+
+
+async def _meters(qrc: QrcClient, component: str) -> list[str]:
+    try:
+        rows = (await qrc.controls(component)).get("Controls", [])
+    except QrcError:
+        return []
+    return [c["Name"] for c in rows if METER.search(c["Name"]) and isinstance(c.get("Value"), (int, float))
+            and c.get("Direction", "Read") != "Write"]
+
+
+async def listen(qrc: QrcClient, components: list[str], seconds: float, interval: float = 0.2) -> list[dict]:
+    """The highest value each meter of these blocks reaches during `seconds` (speak in each mic, play each
+    source meanwhile), with a verdict: silent, ok, hot or clipping."""
+    out = []
+    names = {c: await _meters(qrc, c) for c in components}
+    peaks: dict[tuple[str, str], float] = {}
+    loop = asyncio.get_running_loop()
+    end = loop.time() + seconds
+    while loop.time() < end:
+        for comp, ctl in names.items():
+            if not ctl:
+                continue
+            for row in (await qrc.get(comp, ctl)).get("Controls", []):
+                v = row.get("Value")
+                if isinstance(v, (int, float)):
+                    k = (comp, row["Name"])
+                    peaks[k] = max(peaks.get(k, -200.0), float(v))
+        await asyncio.sleep(interval)
+    for (comp, ctl), v in sorted(peaks.items()):
+        state = "clipping" if v >= CLIP else "hot" if v >= HOT else "silent" if v <= SILENT else "ok"
+        out.append({"component": comp, "meter": ctl, "max_db": round(v, 1), "state": state})
+    return out
+
+
+async def run_steps(qrc: QrcClient, steps: list[dict]) -> list[dict]:
+    """Room-logic scenario steps (delivery.logic_steps) played on the Core over QRC."""
+    results = []
+    for s in steps:
+        if "wait" in s:
+            await asyncio.sleep(float(s["wait"]))
+        elif "set" in s:
+            x = s["set"]
+            await qrc.set(x["component"], x["control"], x["value"])
+        elif "expect" in s:
+            x = s["expect"]
+            rows = (await qrc.get(x["component"], [x["control"]])).get("Controls", [])
+            got = rows[0] if rows else {}
+            if "string" in x:
+                ok = got.get("String") == x["string"]
+            else:
+                want, v = x["value"], got.get("Value")
+                want = float(want) if not isinstance(want, bool) else (1.0 if want else 0.0)
+                ok = v is not None and abs(float(v) - want) <= x.get("tolerance", 0.05) * max(1.0, abs(want))
+            results.append({"label": s.get("label", ""), "component": x["component"], "control": x["control"],
+                            "want": x.get("string", x.get("value")), "got": got.get("String", got.get("Value")), "ok": ok})
+    return results
+
+
+async def site_check(qrc: QrcClient, design: dict, listen_seconds: float = 0, run_modes: bool = False,
+                     logics: list | None = None) -> dict:
+    """What only the real system shows: the Core runs this design and is active, the I/O hardware settings
+    (Flex outputs enabled, phantom, preamps) are the file's, each input and output carries signal, and
+    (run_modes) every room-logic mode does on the Core what the design says."""
+    status = await qrc.status()
+    cmp = await compare(qrc, design)
+    io = set(_io_names(design))
+    hardware = [d for d in cmp["differences"] if d["component"] in io or IO_HARDWARE.search(d["control"])]
+    other = [d for d in cmp["differences"] if d not in hardware]
+    findings = []
+    if not cmp["same_design_name"]:
+        findings.append({"severity": "blocking", "what": f"the Core runs {cmp['running_design']!r}, not this design"})
+    state = status.get("State")
+    if state and state != "Active":
+        findings.append({"severity": "blocking", "what": f"the Core is {state}, not Active (redundant pair in standby?)"})
+    if status.get("IsEmulator"):
+        findings.append({"severity": "warning", "what": "this is the emulator: hardware settings and levels mean nothing here"})
+    for d in hardware:
+        findings.append({"severity": "blocking", "what": f"{d['component']}.{d['control']} is {d['core']} on the Core, "
+                                                         f"{d['file']} in the file (I/O hardware setting)"})
+    if cmp["not_visible_over_qrc"]:
+        findings.append({"severity": "warning", "what": "not readable over QRC (Script Access): "
+                                                        + ", ".join(cmp["not_visible_over_qrc"])})
+    out = {"core": qrc.host, "status": {k: status.get(k) for k in ("DesignName", "DesignCode", "Platform", "State",
+                                                                     "IsRedundant", "IsEmulator") if k in status},
+           "hardware_differences": hardware, "other_differences": other, "checked": cmp["checked"]}
+    if listen_seconds:
+        levels = await listen(qrc, sorted(io), listen_seconds)
+        out["levels"] = levels
+        for x in levels:
+            if x["state"] in ("clipping", "hot"):
+                findings.append({"severity": "blocking" if x["state"] == "clipping" else "warning",
+                                 "what": f"{x['component']}.{x['meter']} reaches {x['max_db']} dB ({x['state']})"})
+        silent = [f"{x['component']}.{x['meter']}" for x in levels if x["state"] == "silent"]
+        if silent:
+            findings.append({"severity": "warning", "what": "no signal during the listen (speak / play on each): "
+                                                            + ", ".join(silent[:20]) + (" …" if len(silent) > 20 else "")})
+    if run_modes and logics:
+        from qsys_mcp import delivery
+        res = await run_steps(qrc, delivery.logic_steps(logics))
+        out["modes"] = {"checked": len(res), "failed": [r for r in res if not r["ok"]]}
+        for r in out["modes"]["failed"]:
+            findings.append({"severity": "blocking", "what": f"{r['label']}: {r['component']}.{r['control']} is {r['got']}, "
+                                                             f"expected {r['want']}"})
+    out["findings"] = findings
+    out["verdict"] = "ok" if not any(f["severity"] == "blocking" for f in findings) else "to fix"
+    return out

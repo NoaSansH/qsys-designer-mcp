@@ -12,7 +12,12 @@ is optional and adapts the room:
   meeting     mics: "core" (analog mics on Flex inputs, AEC in the Core) or "dante" (a ceiling mic with its
               own AEC), mic_inputs [1, 2], speakers [3, 4] (Flex channels L, R), teams (default true: the
               Teams/Zoom mute follows the room's mic mute over USB HID)
-  divisible   rooms ["Salle A", "Salle B"], inputs [1, 2] (program source of each room), speakers [1, 2]
+  divisible   rooms ["Salle A", "Salle B", "Salle C"] (2 to 8 in a row, or count), inputs [1, 2, 3] (program
+              source of each room), speakers [4, 5, 6], wall_names, sensors [{"block", "control"}] per wall
+  training    a meeting room with more mics and a camera that follows who speaks: mic_inputs [1, 2, 3, 4] (1 to 6,
+              AEC in the Core), speakers [5, 6], camera {"driver": "visca", "host": ...} (any devices driver;
+              preset N = mic N, preset 0 = the wide shot), teams
+  paging      zones [{"name": "Hall", "speakers": [3]}, ...] (1 to 8), music 1, page_mic 2 (Flex inputs)
   auditorium  sources [{"label": "PC", "inputs": [1, 2]}, ...] (Flex inputs L, R; 1 to 6 sources),
               mics [5, 6] (Flex inputs of the speech mics, to the PA), zones [{"name": "Salle", "speakers": [1, 2]}]
 
@@ -26,13 +31,15 @@ import copy
 
 from qsys_mcp import roomlogic
 
-TYPES = ("meeting", "divisible", "auditorium")
+TYPES = ("meeting", "divisible", "auditorium", "paging", "training")
 MERGED = ("components", "wires", "signals", "graphics", "snapshot_banks", "named_controls", "ucis", "inventory")
 LABELS = {
     "fr": {"off": "Éteint", "meeting": "Réunion", "split": "Séparées", "joined": "Réunies", "talk": "Conférence",
-           "film": "Projection", "mics": "Micros", "room": "Salle"},
+           "film": "Projection", "mics": "Micros", "room": "Salle", "on": "Marche", "page": "Appel",
+           "music": "Musique", "wall": "Mur", "camera": "Caméra", "follow": "Suivi caméra"},
     "en": {"off": "Off", "meeting": "Meeting", "split": "Separate", "joined": "Combined", "talk": "Presentation",
-           "film": "Film", "mics": "Mics", "room": "Room"},
+           "film": "Film", "mics": "Mics", "room": "Room", "on": "On", "page": "Page",
+           "music": "Music", "wall": "Wall", "camera": "Camera", "follow": "Camera follow"},
 }
 
 
@@ -44,7 +51,7 @@ def build(brief: dict) -> dict:
     lang = brief.get("lang", "fr")
     words = LABELS.get(lang, LABELS["fr"])
     name = brief.get("name") or words["room"]
-    spec, logic, summary, roles = {"meeting": _meeting, "divisible": _divisible, "auditorium": _auditorium}[kind](
+    spec, logic, summary, roles = {"meeting": _meeting, "divisible": _divisible, "auditorium": _auditorium, "paging": _paging, "training": _training}[kind](
         brief, words)
     logic = {"name": name, "lang": lang, **logic, **(brief.get("logic") or {})}
     problems = roomlogic.validate(logic)
@@ -124,32 +131,187 @@ def _meeting(brief: dict, words: dict):
     return spec, logic, summary, ({"aec_reference": "REF.in.1", "mics": ["MIC"]} if dante else {})
 
 
-def _divisible(brief: dict, words: dict):
-    rooms = brief.get("rooms", [f"{words['room']} A", f"{words['room']} B"])
-    ins, spk = brief.get("inputs", [1, 2]), brief.get("speakers", [3, 4])
-    _flex(ins, spk)
-    spec = {"include": [{"template": "divisible_room",
-                         "params": {"PGM_A": ins[0], "PGM_B": ins[1], "SPK_A": spk[0], "SPK_B": spk[1]}}]}
+LETTERS = "ABCDEFGH"
 
-    def wall(open_: bool) -> list[dict]:
-        """Separate: each room its own source. Combined: room A's source in both rooms (never two
-        programs summed in one room)."""
-        return [{"block": "ROUTE", "control": "input_1_output_2_mute", "value": not open_},
-                {"block": "ROUTE", "control": "input_2_output_2_mute", "value": open_},
-                {"block": "ROUTE", "control": "input_2_output_1_mute", "value": True},
-                {"block": "ROUTE", "control": "input_1_output_1_mute", "value": False}]
-    vols = [{"name": r, "block": b, "min": -40, "max": 0, "default": -15, "step": 2}
-            for r, b in zip(rooms, ("VOL_A", "VOL_B"))]
-    logic = {"volumes": vols, **_modes_off_on(words, [
-        {"name": "Separate", "label": words["split"], "volumes_muted": False, "set": wall(False)},
-        {"name": "Combined", "label": words["joined"], "volumes_muted": False, "set": wall(True)}])}
-    logic["modes"][0]["set"] = wall(False)
+
+def _training(brief: dict, words: dict):
+    """The meeting room's audio (AEC per mic in the Core, automix, reference after the limiter) with 1 to 6 mics,
+    and a camera driven by the automixer: the mic that speaks gets its preset, silence brings the wide shot."""
+    from qsys_mcp import templates
+    mics = brief.get("mic_inputs", [1, 2, 3, 4])
+    spk = brief.get("speakers", [len(mics) + 1, len(mics) + 2])
+    if not 1 <= len(mics) <= 6:
+        raise ValueError("training: 1 to 6 mics")
+    _flex(mics, spk)
+    base = templates.expand({"include": [{"template": "conference_core_aec",
+                                          "params": {"MIC_1": mics[0], "MIC_2": mics[min(1, len(mics) - 1)],
+                                                     "SPK_L": spk[0], "SPK_R": spk[1]}}]})
+    n = len(mics)
+    for c in base["components"]:
+        if c["name"] == "AEC":
+            c["properties"]["channel_count"], c["label"] = n, f"AEC {n} ch"
+        if c["name"] == "AMX":
+            c["properties"]["n_channels"] = n
+            c["note"] = "Gain-sharing, after the AEC.\nchannel_N_open drives the camera."
+    base["wires"] = [w for w in base["wires"] if not (w[1].startswith("AEC.in.") and w[1] != "AEC.in.Reference")
+                     and not (w[0].startswith("AEC.out.") and w[1].startswith("AMX.in."))]
+    for i, ch in enumerate(mics, 1):
+        base["wires"] += [[f"FLEX_IN.out.{ch}", f"AEC.in.{i}", f"Mic {i}"], [f"AEC.out.{i}", f"AMX.in.{i}", f"Mic {i} AEC"]]
+    cam = {"name": brief.get("camera_name", words["camera"]),
+           **{"driver": "visca", "host": "192.168.1.60"}, **(brief.get("camera") or {})}
+    spec, logic, summary, roles = _meeting({**brief, "mics": "core", "mic_inputs": mics[:2], "speakers": spk}, words)
+    spec.pop("include")
+    spec["components"] = base["components"] + spec["components"]
+    spec["wires"] = base["wires"]
+    spec["signals"] = base.get("signals", [])
+    spec["zones"] = base.get("zones", {})
+    spec["core"] = {**base.get("core", {}), **spec.get("core", {})}       # the USB speakerphone bridge
+    logic["devices"] = [{**cam, "on_in": ["Meeting"]}]
+    logic["camera_follow"] = {"mics": [{"gate": {"block": "AMX", "control": f"channel_{i}_open"},
+                                        "shot": {"device": cam["name"], "preset": i}} for i in range(1, n + 1)],
+                              "home": {"device": cam["name"], "preset": 0}, "hold": 1.5, "release": 5}
+    summary[0] = (f"training room: PC over the Core's USB speakerphone bridge, {n} mics on Flex inputs "
+                  f"{', '.join(map(str, mics))} (one AEC channel each), speakers on Flex outputs {spk[0]}/{spk[1]}")
+    summary.insert(2, f"camera {cam['name']!r} ({cam['driver']} at {cam['host']}): follows the automixer (mic N -> preset N "
+                      "after 1.5 s), wide shot (preset 0) after 5 s of silence; a CameraFollow button turns it off; "
+                      "store the presets on site")
+    return spec, logic, summary, roles
+
+
+def _divisible(brief: dict, words: dict):
+    """2 to 8 rooms in a row with movable walls between them: each room plays its own source; rooms joined by
+    open walls all play the source of the first room of the group (never two programs summed)."""
+    n = len(brief.get("rooms") or []) or int(brief.get("count", 2))
+    if not 2 <= n <= 8:
+        raise ValueError("divisible: 2 to 8 rooms")
+    rooms = brief.get("rooms") or [f"{words['room']} {LETTERS[i]}" for i in range(n)]
+    ins = brief.get("inputs") or list(range(1, n + 1))
+    spk = brief.get("speakers") or list(range(n + 1, 2 * n + 1))
+    if len(ins) != n or len(spk) != n:
+        raise ValueError(f"divisible: give one input and one speaker channel per room ({n})")
+    _flex(ins, spk)
+    sensors = brief.get("sensors") or []
+    route_values = {}
+    for o in range(1, n + 1):
+        for i in range(1, n + 1):
+            route_values[f"input_{i}_output_{o}_gain"] = 0
+            route_values[f"input_{i}_output_{o}_mute"] = i != o
+    route_values.update({**{f"input_{i}_label": f"Source {r}" for i, r in enumerate(rooms, 1)},
+                         **{f"output_{o}_label": r for o, r in enumerate(rooms, 1)}})
+    comps = [{"name": "FLEX_IN", "inventory": "Flex In", "zone": "SOURCES", "label": "Inputs",
+              "note": "One program source per room,\nabout -20 dBFS."},
+             {"name": "ROUTE", "class": "mixer", "zone": "ROUTING", "label": f"Room routing\n{n} x {n}",
+              "properties": {"n_inputs": n, "n_stereo_inputs": 0, "n_outputs": n, "n_stereo_outputs": 0,
+                             "input_bank_strategy": 0, "output_bank_strategy": 0, "crosspoint_mute": True,
+                             "pan_strategy": 0, "label_controls": True},
+              "values": route_values, "note": "Set by the room logic from the walls:\na group plays its first room's source."}]
+    wires, volumes, flex_out = [], [], {}
+    for k, (room, i, o) in enumerate(zip(rooms, ins, spk), 1):
+        L = LETTERS[k - 1]
+        comps += [{"name": f"VOL_{L}", "class": "gain", "zone": f"{words['room'].upper()} {L}", "label": f"Volume {room}",
+                   "properties": {"multi_channel_type": 1, "multi_channel_count": 1, "max_gain": 0, "min_gain": -100},
+                   "values": {"gain": -15}},
+                  {"name": f"LIM_{L}", "class": "limiter_peak", "zone": f"{words['room'].upper()} {L}", "label": f"Limiter {room}",
+                   "properties": {"multi_channel_type": 1, "multi_channel_count": 1, "b_has_sidechain": False},
+                   "values": {"threshold_level": -3}}]
+        wires += [[f"FLEX_IN.out.{i}", f"ROUTE.in.{k}", f"Src {L}"], [f"ROUTE.out.{k}", f"VOL_{L}.in.1", f"Room {L}"],
+                  [f"VOL_{L}.out.1", f"LIM_{L}.in.1", f"Room {L} vol"], [f"LIM_{L}.out.1", f"SPK.in.{o}", f"Spk {L}"]]
+        flex_out[f"channel_{o}_flex_output_enable"] = True
+        volumes.append({"name": room, "block": f"VOL_{L}", "min": -40, "max": 0, "default": -15, "step": 2})
+    comps.append({"name": "SPK", "inventory": "Flex Out", "zone": "OUTPUTS", "label": "Speakers", "values": flex_out,
+                  "note": "Set Max Level to the amps."})
+    walls = []
+    for k in range(n - 1):
+        w = {"name": brief.get("wall_names", [None] * n)[k] if brief.get("wall_names") else
+             f"{words['wall']} {LETTERS[k]}-{LETTERS[k + 1]}"}
+        if k < len(sensors) and sensors[k]:
+            w["sensor"] = sensors[k]
+        walls.append(w)
+    closed, opened = [False] * (n - 1), [True] * (n - 1)
+    logic = {"volumes": volumes, "partitions": {"block": "ROUTE", "rooms": rooms, "walls": walls, "link_volumes": True},
+             **_modes_off_on(words, [{"name": "Separate", "label": words["split"], "volumes_muted": False, "walls": closed},
+                                     {"name": "Combined", "label": words["joined"], "volumes_muted": False, "walls": opened}])}
+    logic["modes"][0]["walls"] = closed
     del logic["modes"][0]["mic_mute"]               # no mics in this room
-    summary = [f"divisible room: {rooms[0]} (Flex in {ins[0]} -> out {spk[0]}) and {rooms[1]} "
-               f"(Flex in {ins[1]} -> out {spk[1]}), one movable wall",
-               "modes: Off, Separate (each room its own source), Combined (room A's source in both rooms)",
-               "the wall's position is set by the modes; a partition sensor can drive WALL.WallOpen (extra)"]
-    return spec, logic, summary, {}
+    zones = {"SOURCES": {"fill": "#40D32F2F"}, "ROUTING": {"fill": "#401E88E5"}, "OUTPUTS": {"fill": "#40FB8C00"},
+             **{f"{words['room'].upper()} {LETTERS[k]}": {"fill": "#4043A047"} for k in range(n)}}
+    summary = [f"divisible room: {n} rooms in a row (" + ", ".join(f"{r}: Flex in {i} -> out {o}" for r, i, o in zip(rooms, ins, spk))
+               + f"), {n - 1} movable wall(s)",
+               "modes: Off, Separate (each room its own source), Combined (all walls open, the first room's source "
+               "everywhere); each wall also has its own button" + (" and its sensor" if sensors else "")
+               + ", any mix of open walls works (rooms joined share one volume)",
+               "a partition sensor per wall: sensors [{\"block\": ..., \"control\": ...}] (a GPIO input, in extra)"]
+    return {"components": comps, "wires": wires, "zones": zones}, logic, summary, {}
+
+
+def _paging(brief: dict, words: dict):
+    """Background music in several zones, a paging mic that ducks the music and speaks in the zones picked."""
+    zones = brief.get("zones") or [{"name": f"Zone {i}"} for i in (1, 2)]
+    if not 1 <= len(zones) <= 8:
+        raise ValueError("paging: 1 to 8 zones")
+    music, mic = brief.get("music", 1), brief.get("page_mic", 2)
+    for zi, z in enumerate(zones):
+        z.setdefault("speakers", [zi + 3])
+    _flex([music, mic], [ch for z in zones for ch in z["speakers"]])
+    n = len(zones)
+    zv = {}
+    for o in range(1, n + 1):
+        zv.update({f"input_1_output_{o}_gain": 0, f"input_1_output_{o}_mute": True,
+                   f"input_2_output_{o}_gain": 0, f"input_2_output_{o}_mute": False})
+    zv.update({"input_1_label": "Page", "input_2_label": "Music", **{f"output_{o}_label": z["name"] for o, z in enumerate(zones, 1)}})
+    comps = [{"name": "FLEX_IN", "inventory": "Flex In", "zone": "SOURCES", "label": "Inputs", "note": "Music and paging mic."},
+             {"name": "MUSIC_VOL", "class": "gain", "zone": "SOURCES", "label": "Music level",
+              "properties": {"multi_channel_type": 1, "multi_channel_count": 1, "max_gain": 0, "min_gain": -100},
+              "values": {"gain": -6}},
+             {"name": "PAGE_MIC", "class": "gain", "zone": "PAGING", "label": "Page mic",
+              "properties": {"multi_channel_type": 1, "multi_channel_count": 1, "max_gain": 0, "min_gain": -100},
+              "values": {"gain": 0, "mute": True}, "note": "Closed until the Page button\nis held."},
+             {"name": "DUCK", "class": "priority_ducker", "zone": "PAGING", "label": "Ducker", "properties": {"n_channels": 1},
+              "values": {"threshold_level": -40, "depth": 20}, "note": "Music down 20 dB\nwhile the page speaks."},
+             {"name": "ZONES", "class": "mixer", "zone": "PAGING", "label": f"Zones\n2 x {n}",
+              "properties": {"n_inputs": 2, "n_stereo_inputs": 0, "n_outputs": n, "n_stereo_outputs": 0,
+                             "input_bank_strategy": 0, "output_bank_strategy": 0, "crosspoint_mute": True,
+                             "pan_strategy": 0, "label_controls": True},
+              "values": zv, "note": "Page -> zone N: input_1_output_N_mute\n(set by the zone buttons)."}]
+    wires = [[f"FLEX_IN.out.{music}", "MUSIC_VOL.in.1", "Music in"], ["MUSIC_VOL.out.1", "DUCK.in.1", "Music"],
+             [f"FLEX_IN.out.{mic}", "PAGE_MIC.in.1", "Page mic"], ["PAGE_MIC.out.1", "DUCK.in.Priority", "Page"],
+             ["PAGE_MIC.out.1", "ZONES.in.1", "Page"], ["DUCK.out.1", "ZONES.in.2", "Music ducked"]]
+    volumes, switches, flex_out = [], [], {}
+    page_word = words["page"]
+    for k, z in enumerate(zones, 1):
+        p = f"Z{k}_"
+        comps += [{"name": p + "VOL", "class": "gain", "zone": "ZONES", "label": f"{z['name']} volume",
+                   "properties": {"multi_channel_type": 1, "multi_channel_count": 1, "max_gain": 0, "min_gain": -100},
+                   "values": {"gain": -10}},
+                  {"name": p + "LIM", "class": "limiter_peak", "zone": "ZONES", "label": f"{z['name']} limiter",
+                   "properties": {"multi_channel_type": 1, "multi_channel_count": 1, "b_has_sidechain": False},
+                   "values": {"threshold_level": -3}}]
+        wires += [[f"ZONES.out.{k}", f"{p}VOL.in.1", z["name"]], [f"{p}VOL.out.1", f"{p}LIM.in.1", f"{z['name']} vol"]]
+        for j, ch in enumerate(z["speakers"]):
+            wires.append([f"{p}LIM.out.1", f"SPK.in.{ch}", f"Spk {z['name']}" if j == 0 else None])
+            flex_out[f"channel_{ch}_flex_output_enable"] = True
+        volumes.append({"name": z["name"], "block": p + "VOL", "min": -40, "max": 0, "default": -10, "step": 2})
+        switches.append({"name": f"{page_word} {z['name']}", "block": "ZONES", "control": f"input_1_output_{k}_mute",
+                         "on": False, "off": True})
+    wires = [w if w[2] else w[:2] for w in wires]
+    switches.insert(0, {"name": page_word, "block": "PAGE_MIC", "control": "mute", "on": False, "off": True, "momentary": True})
+    volumes.append({"name": words["music"], "block": "MUSIC_VOL", "min": -40, "max": 0,
+                    "default": -6, "step": 2})
+    comps.append({"name": "SPK", "inventory": "Flex Out", "zone": "ZONES", "label": "Speakers", "values": flex_out,
+                  "note": "Set Max Level to the amps."})
+    logic = {"volumes": volumes, "switches": switches,
+             **_modes_off_on(words, [{"name": "On", "label": words["on"],
+                                      "volumes_muted": False}])}
+    del logic["modes"][0]["mic_mute"]
+    logic["modes"][0]["set"] = [{"block": "PAGE_MIC", "control": "mute", "value": True}]
+    summary = [f"paging and music: {n} zone(s) (" + ", ".join(f"{z['name']} on Flex out {z['speakers']}" for z in zones)
+               + f"), music on Flex in {music}, paging mic on Flex in {mic}",
+               f"hold {page_word!r} to speak in the zones whose {page_word} button is on; the music ducks 20 dB meanwhile",
+               "modes: Off (everything muted), On; a volume per zone and for the music",
+               "on site: page mic preamp and phantom, ducker threshold to the mic's level, a chime (extra) if wanted"]
+    return {"components": comps, "wires": wires,
+            "zones": {"SOURCES": {"fill": "#40D32F2F"}, "PAGING": {"fill": "#408E24AA"}, "ZONES": {"fill": "#40FB8C00"}}}, \
+        logic, summary, {}
 
 
 def _auditorium(brief: dict, words: dict):

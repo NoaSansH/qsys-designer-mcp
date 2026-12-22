@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -102,6 +103,19 @@ def test_close_all_when_asked(monkeypatch, launched):
 def test_launched_pids_survive_a_restart(monkeypatch, launched):
     monkeypatch.setattr(app, "_designer_windows", lambda: [FakeWindow("A - Q-SYS Designer [9.13.1]", 7)])
     app.Designer()._remember(7)
+    assert app.Designer()._launched == {7}
+
+
+def test_another_live_session_keeps_its_designers(monkeypatch, launched):
+    """Two Claude sessions each run a server: one must never close a Designer the other launched."""
+    wins = [FakeWindow("Mine - Q-SYS Designer [10.5.0]", 7), FakeWindow("EPFL - Q-SYS Designer [10.5.0]", 8)]
+    monkeypatch.setattr(app, "_designer_windows", lambda: wins)
+    monkeypatch.setattr(app, "_process_alive", lambda pid: pid == 4242)       # the other server is running
+    app._save_launched({8: 4242, 9: 1111})                                      # 9: its server has stopped
+    d = app.Designer()
+    assert d._launched == {9}
+    d._remember(7)
+    assert app._load_launched() == {7: os.getpid(), 8: 4242}                    # its entry kept, 9 gone with its window
     assert app.Designer()._launched == {7}
 
 

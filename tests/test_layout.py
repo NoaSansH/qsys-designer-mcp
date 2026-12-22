@@ -57,3 +57,17 @@ def test_placed_blocks_stay_put_unless_layout_is_auto():
     out = layout.auto_layout(s)
     assert all((c["x"], c["y"]) == (1, 2) for c in out["components"])
     assert any(g["text"] == "ceiling mic" for g in out["graphics"])   # notes still placed
+
+
+def test_meeting_room_reads_left_to_right():
+    """The schematic reads like the signal: inputs, mics, mix, outputs; the AEC reference leaves the limiter."""
+    from qsys_mcp import roombrief, templates
+    spec = layout.auto_layout(templates.expand(roombrief.build({"type": "meeting"})["spec"]))
+    at = {c["name"]: (c["x"], c["y"]) for c in spec["components"]}
+    order = ["FLEX_IN", "AEC", "AMX", "MIC_MUTE", "MIX", "VOL", "EQ", "LIM", "SPK"]
+    assert [at[n][0] for n in order] == sorted(at[n][0] for n in order)
+    assert len({at[n][1] for n in order}) == 1                       # the main chain on one row
+    assert at["MIC_METER"][0] == at["MIC_MUTE"][0] and at["MIC_METER"][1] > at["MIC_MUTE"][1]
+    assert at["REF_SUM"][0] > at["LIM"][0]                           # taken after the limiter
+    assert at["ROOM_CONTROL"][1] > at["FLEX_IN"][1]                  # control under the audio
+    assert ["REF_SUM.out.1", "AEC.in.Reference", "AEC ref"] in spec["signals"]   # no wire back across the page

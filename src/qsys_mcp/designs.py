@@ -64,6 +64,11 @@ def expand_room_logic(spec: dict) -> list[str]:
             else:
                 access = target.get("script_access", "None")
                 target["script_access"] = SCRIPT_OPEN.get(access, access)
+        if cfg.get("crestron"):                    # the Crestron program reaches these over QRC (crestron_plan)
+            from qsys_mcp import crestron
+            for block, access in crestron.plan(cfg, c.get("name") or "ROOM_CONTROL")["script_access"].items():
+                if block in by_name and block != (c.get("name") or "ROOM_CONTROL"):
+                    by_name[block]["script_access"] = access
     ucis = spec.get("ucis", [])
     for i, u in enumerate(ucis):
         want = u.get("room_panel")

@@ -23,9 +23,13 @@ THEMES = {
 FORMATS = {"1280x800": (1280, 800), "1920x1200": (1920, 1200), "1920x1080": (1920, 1080), "1280x720": (1280, 720),
            "1024x600": (1024, 600), "800x480": (800, 480), "800x1280": (800, 1280)}
 WORDS = {"fr": {"modes": "MODES", "volume": "VOLUME", "mic": "MICROS COUPÉS", "mic_on": "Micros", "sources": "SOURCES",
-                "mute": "MUET", "home": "Accueil", "audio": "Audio"},
+                "mute": "MUET", "home": "Accueil", "audio": "Audio",
+                "walls": "CLOISONS", "switches": "COMMANDES", "devices": "ÉQUIPEMENTS", "more": "Commandes",
+                "follow": "Suivi caméra"},
          "en": {"modes": "MODES", "volume": "VOLUME", "mic": "MICS MUTED", "mic_on": "Mics", "sources": "SOURCES",
-                "mute": "MUTE", "home": "Home", "audio": "Audio"}}
+                "mute": "MUTE", "home": "Home", "audio": "Audio",
+                "walls": "WALLS", "switches": "CONTROLS", "devices": "EQUIPMENT", "more": "Controls",
+                "follow": "Camera follow"}}
 MIN_TOUCH = 56            # px at 800 px of height: smaller buttons are hard to hit
 
 
@@ -71,7 +75,8 @@ def build(cfg: dict, component: str = "ROOM_CONTROL", name: str | None = None, t
     # title bar: room name, current mode (under the name on a portrait screen), link to the other page
     portrait = W < H
     on_home = s["volumes"][:2] if not portrait else []              # portrait: volumes get their own page
-    links_w = round(150 * k) + gap if len(s["volumes"]) > len(on_home) else 0
+    n_links = (len(s["volumes"]) > len(on_home)) + bool(s.get("switches") or s.get("partitions") or s.get("devices") or s.get("camera_follow"))
+    links_w = (round(150 * k) * n_links + gap) if n_links else 0
     row = round(44 * k)
     name_w = (W - 2 * m - links_w) if portrait else W // 2 - m
     els.append({"type": "text", "text": s["name"], "x": m, "y": m, "w": name_w, "h": row, "color": t["text"],
@@ -136,6 +141,35 @@ def build(cfg: dict, component: str = "ROOM_CONTROL", name: str | None = None, t
             _volumes(audio, chunk, m + gap, top + round(24 * k), bottom - gap - round(16 * k), k, gap, t, component, w)
             break                                  # one row: more volumes than that belong on a mixer page
         pages.append({"name": w["audio"], "color": t["bg"], "elements": audio})
+    sections = [(w["walls"], [(x["button"], x["name"]) for x in (s.get("partitions") or {}).get("walls", [])], None),
+                (w["switches"], [(x["button"], x["name"]) for x in s.get("switches", [])]
+                 + ([(s["camera_follow"]["button"], w["follow"])] if s.get("camera_follow") else []), None),
+                (w["devices"], [(x["power"], x["name"]) for x in s.get("devices", [])], [x["status"] for x in s.get("devices", [])])]
+    sections = [x for x in sections if x[1]]
+    if sections:
+        more: list[dict] = []
+        y, ch = top, (bottom - gap - top - gap * (len(sections) - 1)) // len(sections)
+        for title, buttons, statuses in sections:
+            more.append({"type": "group_box", "x": m, "y": y, "w": W - 2 * m, "h": ch, "fill": t["card"], "stroke": t["stroke"],
+                         "stroke_width": 1, "corner_radius": round(14 * k)})
+            more.append({"type": "text", "text": title, "x": m + gap, "y": y + round(12 * k), "w": W - 2 * m - 2 * gap,
+                         "h": round(26 * k), "color": t["dim"], "font_size": round(15 * k), "align": "Left"})
+            per = min(len(buttons), 4)
+            bw = (W - 2 * m - 2 * gap - gap * (per - 1)) // per
+            rows = -(-len(buttons) // per)
+            st_h = round(28 * k) if statuses else 0
+            bh = max(round(MIN_TOUCH * k), (ch - round(60 * k) - (rows - 1) * gap) // rows - st_h)
+            for i, (control, label) in enumerate(buttons):
+                bx, by = m + gap + (i % per) * (bw + gap), y + round(46 * k) + (i // per) * (bh + st_h + gap)
+                more.append({"type": "control", "component": component, "control": control, "x": bx, "y": by, "w": bw,
+                             "h": bh, "style": "Button", "color": t["ok"], "off_color": t["off"], "text_color": t["on_text"],
+                             "font_size": round(20 * k), "corner_radius": round(12 * k), "label": label})
+                if statuses:
+                    more.append({"type": "control", "component": component, "control": statuses[i], "x": bx, "y": by + bh + 2,
+                                 "w": bw, "h": st_h - 2, "style": "Text", "color": t["card"], "text_color": t["dim"],
+                                 "font_size": round(13 * k)})
+            y += ch + gap
+        pages.append({"name": w["more"], "color": t["bg"], "elements": more})
     if logo:
         pages[0]["elements"].append({"type": "image", "file": logo, "x": W - m - round(160 * k), "y": bottom + round(4 * k),
                                      "w": round(160 * k), "h": round(36 * k)})
