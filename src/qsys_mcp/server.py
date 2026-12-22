@@ -1074,6 +1074,62 @@ def eq_measure(session: str, position: str, output_device: str | int | None = No
     return {"kept": True, **q, "measured": len(s["curves"]), "left": left}
 
 
+@tool(PLAYS_SOUND)
+def eq_play(session: str, output_device: str | int | None = None, level_dbfs: float = -40.0, repeats: int = 3,
+            seconds: float = 6.0) -> dict:
+    """For a phone used as the mic (no measurement mic on the PC): play 3 s of silence then the sweep
+    `repeats` times from this PC into Q-SYS, while the phone records (iPhone: Voice Memos / Dictaphone, or any
+    app that records WAV without processing). PLAYS SOUND IN THE ROOM. Tell the user to start recording at the
+    position BEFORE this call and to stop after it returns (about 3 + repeats x (seconds + 2) s); then they
+    send the file to this PC and eq_import reads it. Same levels as eq_measure: start at -40 dBFS, never above
+    -10."""
+    from qsys_mcp import measure
+    if level_dbfs > -10:
+        raise ValueError("level_dbfs above -10 dBFS is refused: raise the amp or the Q-SYS gain instead")
+    s = _session(session)
+    sw, _ = measure.sweep(seconds, level_db=level_dbfs)
+    sig = measure.train(sw, repeats)
+    s["phone"] = {"level_dbfs": level_dbfs, "seconds": seconds, "repeats": repeats, "lead_s": 3.0}
+    measure.save(session, s)
+    measure.play(sig, output_device)
+    return {"played_s": round(len(sig) / measure.FS, 1), "next": "stop the recording, send the file to this PC, eq_import"}
+
+
+@tool(WRITES_FILE)
+def eq_import(session: str, position: str, file: str) -> dict:
+    """Read a phone's recording of eq_play at one position (WAV; m4a / caf / mp3 too with PyAV, which the
+    [measure] extra installs): the sweeps are found in it, deconvolved and averaged. A clipped or noisy
+    recording, or one where the sweeps weren't found, is refused and not kept. When the takes differ (> 2 dB),
+    the phone's automatic gain or noise reduction is changing the sound: record with an app that turns them
+    off. file can be a folder (Downloads, iCloud Drive): its newest recording is read. The position's curve is marked as a phone measurement, which eq_fit treats with care."""
+    from qsys_mcp import measure
+    s = _session(session)
+    p = s.get("phone")
+    if not p:
+        raise ValueError("eq_play first: the sweep's settings are kept by it")
+    if os.path.isdir(file):          # a folder (Downloads, iCloud Drive...): its newest recording
+        audio = [os.path.join(file, n) for n in os.listdir(file)
+                 if n.lower().rsplit(".", 1)[-1] in ("wav", "m4a", "caf", "mp3", "aac", "mp4")]
+        if not audio:
+            raise FileNotFoundError(f"no recording (wav, m4a, caf, mp3, aac) in {file}")
+        file = max(audio, key=os.path.getmtime)
+    out = measure.from_recording(file, p["level_dbfs"], p["seconds"], p["repeats"], p.get("lead_s", 3.0))
+    q = out["quality"]
+    if q.get("clipped"):
+        return {"kept": False, **q, "advice": "clipped: the phone was too close, or play quieter (-6 dB)"}
+    if "curve" not in out or q["takes"] < 1:
+        return {"kept": False, **q, "advice": "no sweep found: was the phone recording while eq_play played?"}
+    if q.get("snr_db", 99) < 20:
+        return {"kept": False, **q, "advice": "too quiet against the room's noise: play louder (+6 dB, at most -10 dBFS)"}
+    s["curves"] = [c for c in s["curves"] if c.get("name") != position] + \
+        [{"name": position, **out["curve"], **q, "mic": "phone"}]
+    measure.save(session, s)
+    left = [x["name"] for x in s["positions"] if x["name"] not in {c["name"] for c in s["curves"]}]
+    warn = ("the takes differ by %.1f dB: the phone's automatic gain or noise reduction may be on" % q["takes_differ_db"]
+            if q.get("takes_differ_db", 0) > 2 else None)
+    return {"kept": True, "file": file, **q, "warning": warn, "measured": len(s["curves"]), "left": left}
+
+
 @tool(WRITES_FILE)
 def eq_add_curve(session: str, position: str, freqs: list[float], db: list[float]) -> dict:
     """Add a position's response measured with something else (Smaart, REW, a phone app: frequencies in Hz
@@ -1117,12 +1173,21 @@ def eq_fit(session: str, bands: int = 6, low_hz: float | None = None, high_hz: f
     if len(curves) < 2:
         raise ValueError(f"{len(curves)} position(s) measured: at least 2, ideally 5 or more")
     avg = measure.average(curves)
-    fit = measure.fit(avg, n_bands=bands, low=low_hz or s.get("speaker_low_hz", 60.0), high=high_hz,
-                      slope=slope_db_per_octave, spread=avg["spread_db"], max_boost=max_boost_db)
+    low = low_hz or s.get("speaker_low_hz", 60.0)
+    phone = any(c.get("mic") == "phone" for c in curves)
+    max_cut = measure.MAX_CUT
+    if phone:          # an uncalibrated phone mic: only its trusted band, gentler corrections
+        low, high_hz = max(low, measure.PHONE_BAND[0]), min(high_hz, measure.PHONE_BAND[1])
+        max_boost_db, max_cut = min(max_boost_db, 2.0), -8.0
+    fit = measure.fit(avg, n_bands=bands, low=low, high=high_hz, slope=slope_db_per_octave,
+                      spread=avg["spread_db"], max_boost=max_boost_db, max_cut=max_cut)
     s["proposal"] = {**fit, "average": avg, "ignored": ignore_positions or []}
     measure.save(session, s)
     return {"filters": fit["filters"], "rms_error_db": [fit["rms_error_before_db"], fit["rms_error_after_db"]],
-            "positions": avg["positions"], "outliers": avg["outliers"], "eq_component": s["eq_component"]}
+            "positions": avg["positions"], "outliers": avg["outliers"], "eq_component": s["eq_component"],
+            "range_hz": [low, high_hz], **({"phone_mic": "measured with a phone: corrections kept to "
+                                            f"{low:g}-{high_hz:g} Hz, cuts to -8 dB, boosts to +2 dB; "
+                                            "listen before keeping them"} if phone else {})}
 
 
 @tool(LIVE_WRITE)

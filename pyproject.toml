@@ -1,6 +1,6 @@
 [project]
 name = "qsys-designer-mcp"
-version = "0.10.0"
+version = "0.10.1"
 description = "Unofficial MCP server that builds, reads, checks and emulates Q-SYS Designer designs"
 readme = "README.md"
 license = "MIT"
@@ -25,7 +25,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-measure = ["numpy>=1.26", "sounddevice>=0.4"]
+measure = ["numpy>=1.26", "sounddevice>=0.4", "av>=12"]
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "numpy>=1.26"]
 
 [project.urls]

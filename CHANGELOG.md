@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.1 (2026-12-22)
+
+- **Assisted EQ with a phone as the mic**: `eq_play` plays silence then the sweep three times from the PC into Q-SYS while the phone records (iPhone Voice Memos, or any recorder), `eq_import` reads the recording (WAV, or m4a / caf / mp3 with PyAV, now in the `[measure]` extra; a folder gives its newest recording), finds the takes, deconvolves and averages them, and refuses a clipped, noisy or empty one. A phone mic isn't calibrated, so `eq_fit` then corrects only 100 Hz to 8 kHz, cuts at most 8 dB and boosts at most 2 dB.
+
 ## 0.10.0 (2026-12-22)
 
 - **Readable schematics**: the signal reads left to right; taps such as the AEC reference sit under the block they come from, and in the meeting rooms the reference visibly leaves the limiter (joined by signal name, no wire back across the page). Notes are sized for their text.
