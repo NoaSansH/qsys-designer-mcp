@@ -149,7 +149,7 @@ async def _meters(qrc: QrcClient, component: str) -> list[str]:
     except QrcError:
         return []
     return [c["Name"] for c in rows if METER.search(c["Name"]) and isinstance(c.get("Value"), (int, float))
-            and c.get("Direction", "Read") != "Write"]
+            and c.get("Direction", "Read") == "Read"]           # meters only: never a fader or a knob
 
 
 async def listen(qrc: QrcClient, components: list[str], seconds: float, interval: float = 0.2) -> list[dict]:
@@ -239,8 +239,26 @@ async def site_check(qrc: QrcClient, design: dict, listen_seconds: float = 0, ru
             findings.append({"severity": "warning", "what": "no signal during the listen (speak / play on each): "
                                                             + ", ".join(silent[:20]) + (" …" if len(silent) > 20 else "")})
     if run_modes and logics:
-        from qsys_mcp import delivery
-        res = await run_steps(qrc, delivery.logic_steps(logics))
+        from qsys_mcp import delivery, roomlogic
+        before = []                                          # the mode each room is in now, put back afterwards
+        for name, cfg in logics:
+            buttons = [m["button"] for m in roomlogic.settings(cfg)["modes"]]
+            try:
+                rows = (await qrc.get(name, buttons)).get("Controls", [])
+            except QrcError:
+                rows = []
+            lit = [r["Name"] for r in rows if r.get("Value") in (1, 1.0, True)]
+            if lit:
+                before.append((name, lit[0]))
+        try:
+            res = await run_steps(qrc, delivery.logic_steps(logics))
+        finally:
+            for name, button in before:
+                try:
+                    await qrc.set(name, button, 1)
+                except QrcError:
+                    pass
+        out["modes_restored"] = [f"{n}.{b}" for n, b in before]
         out["modes"] = {"checked": len(res), "failed": [r for r in res if not r["ok"]]}
         for r in out["modes"]["failed"]:
             findings.append({"severity": "blocking", "what": f"{r['label']}: {r['component']}.{r['control']} is {r['got']}, "

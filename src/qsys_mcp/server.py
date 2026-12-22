@@ -1009,6 +1009,14 @@ toolset("measure")
 
 EQ_DIR = os.path.join(os.path.expanduser("~"), "Documents", "Q-SYS EQ")
 PLAYS_SOUND = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+_eq_locks: dict = {}
+_eq_busy: set = set()
+
+
+def _eq_lock(path: str):
+    """One lock per session file: the phone page's requests and the tools change it from several threads."""
+    import threading
+    return _eq_locks.setdefault(os.path.abspath(path), threading.RLock())
 
 
 def _session(path: str) -> dict:
@@ -1016,14 +1024,98 @@ def _session(path: str) -> dict:
     return measure.load(path)
 
 
+def _take_settings(s: dict, level_dbfs: float | None = None, seconds: float | None = None,
+                   repeats: int | None = None) -> dict:
+    """The sweep train's settings, kept in the session (the analysis must use the same), checked every time:
+    the level stays between -80 and -10 dBFS whatever the file says."""
+    import math as _m
+    p = s.setdefault("phone", {})
+    p.setdefault("level_dbfs", -40.0)
+    p.setdefault("seconds", 6.0)
+    p.setdefault("repeats", 3)
+    p.setdefault("lead_s", 3.0)
+    p.setdefault("gap_s", 2.0)
+    p.setdefault("f1", max(20.0, float(s.get("speaker_low_hz", 60.0)) / 2))
+    if level_dbfs is not None:
+        p["level_dbfs"] = level_dbfs
+    if seconds is not None:
+        p["seconds"] = seconds
+    if repeats is not None:
+        p["repeats"] = repeats
+    lvl = float(p["level_dbfs"])
+    if not _m.isfinite(lvl) or lvl > -10 or lvl < -80:
+        raise ValueError("level_dbfs must be between -80 and -10 dBFS: raise the amp or the Q-SYS gain instead")
+    if not (2 <= float(p["seconds"]) <= 15 and 1 <= int(p["repeats"]) <= 5 and 20 <= float(p["f1"]) <= 200):
+        raise ValueError("seconds 2-15, repeats 1-5")
+    return p
+
+
+def _train(p: dict):
+    from qsys_mcp import measure
+    sw, _ = measure.sweep(float(p["seconds"]), f1=float(p["f1"]), level_db=float(p["level_dbfs"]))
+    return measure.train(sw, int(p["repeats"]), gap_s=float(p["gap_s"]), lead_s=float(p["lead_s"]))
+
+
+def _analyze(p: dict, x=None, fs=None, path=None) -> dict:
+    from qsys_mcp import measure
+    args = (float(p["level_dbfs"]), float(p["seconds"]), int(p["repeats"]))
+    kw = {"gap_s": float(p["gap_s"]), "f1": float(p["f1"])}
+    if path:
+        return measure.from_recording(path, *args, lead_s=float(p["lead_s"]), **kw)
+    return measure.analyze(x, fs, *args, **kw)
+
+
+def _keep_take(s: dict, position: str, out: dict, mic: str, french: bool = False) -> dict:
+    """Store a take, or say why not and move the level for the next try. A take made while this session's
+    correction is applied is a check (kept apart): mixing it with the others would fit the EQ on itself."""
+    p, q, why = s["phone"], out["quality"], out.get("problem")
+    if position not in {x["name"] for x in s.get("positions", [])} and s.get("positions"):
+        raise ValueError(f"unknown position {position}")
+    if why:
+        if why == "clipped":
+            p["level_dbfs"] = max(-80.0, p["level_dbfs"] - 6)
+            why = (f"saturé : je baisse de 6 dB ({p['level_dbfs']:g} dBFS), refais la mesure" if french else
+                   f"clipped: the level goes down 6 dB ({p['level_dbfs']:g} dBFS), measure again")
+        elif why.startswith("too quiet"):
+            if p["level_dbfs"] <= -16:
+                p["level_dbfs"] += 6
+                why = (f"trop faible : je monte de 6 dB ({p['level_dbfs']:g} dBFS), refais la mesure" if french else
+                       f"too quiet: the level goes up 6 dB ({p['level_dbfs']:g} dBFS), measure again")
+            else:
+                why = ("trop faible même au niveau maximum prévu : monte le volume de la salle, puis refais" if french
+                       else "too quiet at the highest level allowed: raise the room's volume, then measure again")
+        elif french:
+            why = FRENCH_PROBLEMS.get(why.split(":")[0], why)
+        return {"kept": False, "advice": why, **q}
+    entry = {"name": position, **out["curve"], **q, "mic": mic}
+    if (s.get("applied") or {}).get(s.get("eq_component")):
+        s["checks"] = [c for c in s.get("checks", []) if c["name"] != position] + [entry]
+        return {"kept": True, "check": True, **q,
+                "note": ("mesure de contrôle, faite avec l'égalisation appliquée" if french
+                         else "check measurement, made with the correction applied: kept apart from the fit")}
+    s["curves"] = [c for c in s["curves"] if c.get("name") != position] + [entry]
+    s["proposal"] = None                                   # computed without this take: compute again
+    return {"kept": True, **q}
+
+
+FRENCH_PROBLEMS = {
+    "the mic records at": "le micro enregistre en basse qualité (casque Bluetooth ?) : utilise le micro du téléphone",
+    "recording too short": "enregistrement trop court",
+    "sweeps not heard where expected": "balayage pas entendu : le son sort-il bien dans la salle (sortie du PC, gains et mutes du Q-SYS) ?",
+    "no silence before the first sweep": "l'enregistrement a commencé trop tard",
+    "the takes differ": "les passages diffèrent (bruit, mouvement, coupure) : refais la mesure dans le silence",
+}
+
+
 @tool(WRITES_FILE)
 def eq_session(zone: str, eq_component: str, width_m: float, depth_m: float, positions: int = 6,
-               speaker_low_hz: float = 60.0, folder: str | None = None) -> dict:
+               speakers: list[dict] | None = None, speaker_low_hz: float = 60.0, folder: str | None = None) -> dict:
     """Start an assisted EQ of one zone: the parametric EQ block that feeds its speakers (eq_component), the
-    zone's size and how many listening positions to measure (6 is a good default; 3 for a small room, 8-10
-    for a big one). Returns the session file and positions spread over the zone (metres from its front-left
-    corner, as seen from the back). Measure every position with eq_measure (or eq_add_curve), then eq_fit.
-    Big rooms: measure where people sit, never right in front of a speaker or against a wall."""
+    zone's size and how many listening positions to measure (3 for a small room, 6-8 for a big one), its
+    speakers ({"x_m", "y_m"} from the front-left corner, the front being the screen's wall: points keep
+    1.5 m away). The EQ's bands that are on (a preset) stay as they are; the correction uses the free ones.
+    Returns the session file and the positions. Measure each with eq_measure (a mic on this PC), eq_play +
+    eq_import (a recorder) or eq_add_curve, then eq_fit. Simplest with a phone: eq_phone."""
     from qsys_mcp import measure
     folder = folder or EQ_DIR
     os.makedirs(folder, exist_ok=True)
@@ -1031,10 +1123,12 @@ def eq_session(zone: str, eq_component: str, width_m: float, depth_m: float, pos
     if os.path.exists(path):
         raise FileExistsError(f"{path} exists: carry on with it, or delete it to start over")
     s = {"zone": zone, "eq_component": eq_component, "size_m": [width_m, depth_m], "speaker_low_hz": speaker_low_hz,
-         "positions": measure.grid(width_m, depth_m, positions), "curves": []}
+         "speakers": speakers or [], "count": positions,
+         "positions": measure.grid(width_m, depth_m, positions, speakers=speakers), "curves": []}
+    _take_settings(s)
     measure.save(path, s)
     return {"session": path, "positions": s["positions"],
-            "next": "put the mic at ear height (1.2 m seated) on each position in turn and call eq_measure"}
+            "next": "put the mic at ear height (1.2 m seated) on each position in turn and measure it"}
 
 
 @tool(READ_ONLY)
@@ -1047,98 +1141,83 @@ def eq_audio_devices() -> list:
 
 @tool(PLAYS_SOUND)
 def eq_measure(session: str, position: str, output_device: str | int | None = None,
-               input_device: str | int | None = None, level_dbfs: float = -40.0, seconds: float = 6.0,
+               input_device: str | int | None = None, level_dbfs: float | None = None,
                calibration_file: str | None = None) -> dict:
-    """Play a sweep from this PC into Q-SYS and record the measurement mic at one position. PLAYS SOUND IN THE
-    ROOM: warn the people there. Start at -40 dBFS (the default) and raise by 6 dB while the result says
-    'too quiet', never above -10 dBFS; a clipped or noisy take is refused and not kept. The EQ being
-    measured should be flat or bypassed. calibration_file: the mic's (UMIK-style) calibration."""
+    """Play the sweeps from this PC into Q-SYS and record a mic plugged into this PC at one position (about
+    30 s). PLAYS SOUND IN THE ROOM: warn the people there. The level starts at -40 dBFS and moves by 6 dB by
+    itself when a take is too quiet or clipped (never above -10); a take without the sweeps, noisy or
+    uneven is refused and not kept. calibration_file: the mic's (UMIK-style) calibration."""
     from qsys_mcp import measure
-    if level_dbfs > -10:
-        raise ValueError("level_dbfs above -10 dBFS is refused: raise the amp or the Q-SYS gain instead")
-    s = _session(session)
-    sweep, inverse = measure.sweep(seconds, level_db=level_dbfs)
-    quiet = measure.play_record(sweep[:1] * 0, output_device, input_device, tail_s=1.0)
-    rec = measure.play_record(sweep, output_device, input_device)
-    q = measure.quality(rec, quiet)
-    if q["clipped"]:
-        return {"kept": False, **q, "advice": f"clipped: try again at {level_dbfs - 6:g} dBFS"}
-    if q.get("snr_db", 99) < 20:
-        return {"kept": False, **q, "advice": (f"too quiet: try again at {min(level_dbfs + 6, -10):g} dBFS"
-                                              if level_dbfs < -10 else "too quiet at the ceiling: raise the amp")}
-    curve = measure.calibrate(measure.response(measure.impulse(rec, inverse)),
-                              measure.load_calibration(calibration_file) if calibration_file else None)
-    s["curves"] = [c for c in s["curves"] if c.get("name") != position] + [{"name": position, **curve, **q}]
-    measure.save(session, s)
-    left = [p["name"] for p in s["positions"] if p["name"] not in {c["name"] for c in s["curves"]}]
-    return {"kept": True, **q, "measured": len(s["curves"]), "left": left}
+    with _eq_lock(session):
+        s = _session(session)
+        p = _take_settings(s, level_dbfs)
+        measure.save(session, s)
+    rec = measure.play_record(_train(p), output_device, input_device)
+    out = _analyze(p, rec, measure.FS)
+    if not out.get("problem") and calibration_file:
+        out["curve"] = measure.calibrate(out["curve"], measure.load_calibration(calibration_file))
+    with _eq_lock(session):
+        s = _session(session)
+        _take_settings(s)
+        r = _keep_take(s, position, out, "pc")
+        measure.save(session, s)
+    left = [x["name"] for x in s["positions"] if x["name"] not in {c["name"] for c in s["curves"]}]
+    return {**r, "measured": len(s["curves"]), "left": left}
 
 
 @tool(PLAYS_SOUND)
-def eq_play(session: str, output_device: str | int | None = None, level_dbfs: float = -40.0, repeats: int = 3,
-            seconds: float = 6.0) -> dict:
-    """For a phone used as the mic (no measurement mic on the PC): play 3 s of silence then the sweep
-    `repeats` times from this PC into Q-SYS, while the phone records (iPhone: Voice Memos / Dictaphone, or any
-    app that records WAV without processing). PLAYS SOUND IN THE ROOM. Tell the user to start recording at the
-    position BEFORE this call and to stop after it returns (about 3 + repeats x (seconds + 2) s); then they
-    send the file to this PC and eq_import reads it. Same levels as eq_measure: start at -40 dBFS, never above
-    -10."""
+def eq_play(session: str, output_device: str | int | None = None, level_dbfs: float | None = None) -> dict:
+    """For a recorder (a phone's Voice Memos, any app recording WAV) used as the mic: play 3 s of silence then
+    the sweep 3 times from this PC into Q-SYS (about 27 s). PLAYS SOUND IN THE ROOM. Tell the user to start
+    recording at the position BEFORE this call and to stop after it returns; then eq_import reads the file.
+    Simpler with a phone: eq_phone (everything on one page)."""
     from qsys_mcp import measure
-    if level_dbfs > -10:
-        raise ValueError("level_dbfs above -10 dBFS is refused: raise the amp or the Q-SYS gain instead")
-    s = _session(session)
-    sw, _ = measure.sweep(seconds, level_db=level_dbfs)
-    sig = measure.train(sw, repeats)
-    s["phone"] = {"level_dbfs": level_dbfs, "seconds": seconds, "repeats": repeats, "lead_s": 3.0}
-    measure.save(session, s)
+    with _eq_lock(session):
+        s = _session(session)
+        p = _take_settings(s, level_dbfs)
+        measure.save(session, s)
+    sig = _train(p)
     measure.play(sig, output_device)
     return {"played_s": round(len(sig) / measure.FS, 1), "next": "stop the recording, send the file to this PC, eq_import"}
 
 
 @tool(WRITES_FILE)
 def eq_import(session: str, position: str, file: str) -> dict:
-    """Read a phone's recording of eq_play at one position (WAV; m4a / caf / mp3 too with PyAV, which the
-    [measure] extra installs): the sweeps are found in it, deconvolved and averaged. A clipped or noisy
-    recording, or one where the sweeps weren't found, is refused and not kept. When the takes differ (> 2 dB),
-    the phone's automatic gain or noise reduction is changing the sound: record with an app that turns them
-    off. file can be a folder (Downloads, iCloud Drive): its newest recording is read. The position's curve is marked as a phone measurement, which eq_fit treats with care."""
+    """Read a recording of eq_play made at one position (WAV; m4a / caf / mp3 too with PyAV, in the
+    [measure] extra). file can be a folder (Downloads, iCloud Drive): its newest recording is read. The
+    sweeps are found where they were played, deconvolved and combined; a recording without them, clipped,
+    noisy or uneven is refused (with what to do: the level for the next eq_play moves by 6 dB by itself).
+    The curve is marked as a phone measurement, which eq_fit treats with care."""
     from qsys_mcp import measure
-    s = _session(session)
-    p = s.get("phone")
-    if not p:
-        raise ValueError("eq_play first: the sweep's settings are kept by it")
-    if os.path.isdir(file):          # a folder (Downloads, iCloud Drive...): its newest recording
+    if os.path.isdir(file):
         audio = [os.path.join(file, n) for n in os.listdir(file)
                  if n.lower().rsplit(".", 1)[-1] in ("wav", "m4a", "caf", "mp3", "aac", "mp4")]
         if not audio:
             raise FileNotFoundError(f"no recording (wav, m4a, caf, mp3, aac) in {file}")
         file = max(audio, key=os.path.getmtime)
-    out = measure.from_recording(file, p["level_dbfs"], p["seconds"], p["repeats"], p.get("lead_s", 3.0))
-    q = out["quality"]
-    if q.get("clipped"):
-        return {"kept": False, **q, "advice": "clipped: the phone was too close, or play quieter (-6 dB)"}
-    if "curve" not in out or q["takes"] < 1:
-        return {"kept": False, **q, "advice": "no sweep found: was the phone recording while eq_play played?"}
-    if q.get("snr_db", 99) < 20:
-        return {"kept": False, **q, "advice": "too quiet against the room's noise: play louder (+6 dB, at most -10 dBFS)"}
-    s["curves"] = [c for c in s["curves"] if c.get("name") != position] + \
-        [{"name": position, **out["curve"], **q, "mic": "phone"}]
-    measure.save(session, s)
+    with _eq_lock(session):
+        s = _session(session)
+        p = _take_settings(s)
+    out = _analyze(p, path=file)
+    with _eq_lock(session):
+        s = _session(session)
+        _take_settings(s)
+        r = _keep_take(s, position, out, "phone")
+        measure.save(session, s)
     left = [x["name"] for x in s["positions"] if x["name"] not in {c["name"] for c in s["curves"]}]
-    warn = ("the takes differ by %.1f dB: the phone's automatic gain or noise reduction may be on" % q["takes_differ_db"]
-            if q.get("takes_differ_db", 0) > 2 else None)
-    return {"kept": True, "file": file, **q, "warning": warn, "measured": len(s["curves"]), "left": left}
+    return {"file": file, **r, "measured": len(s["curves"]), "left": left}
 
 
 @tool(WRITES_FILE)
 def eq_add_curve(session: str, position: str, freqs: list[float], db: list[float]) -> dict:
-    """Add a position's response measured with something else (Smaart, REW, a phone app: frequencies in Hz
-    and levels in dB, any resolution), instead of eq_measure."""
+    """Add a position's response measured with something else (Smaart, REW: frequencies in Hz and levels in
+    dB, any resolution), instead of eq_measure."""
     import math as _m
     from qsys_mcp import measure
     if len(freqs) != len(db) or len(freqs) < 10:
         raise ValueError("freqs and db: the same length, at least 10 points")
-    s = _session(session)
+    if not all(_m.isfinite(float(v)) for v in list(freqs) + list(db)) or min(freqs) <= 0:
+        raise ValueError("freqs and db must be numbers, freqs above 0")
     grid = measure.bands(24)
     pts = sorted(zip(freqs, db))
     lf = [_m.log(f) for f, _ in pts]
@@ -1153,43 +1232,50 @@ def eq_add_curve(session: str, position: str, freqs: list[float], db: list[float
             i = next(k for k in range(1, len(lf)) if lf[k] >= x)
             t = (x - lf[i - 1]) / (lf[i] - lf[i - 1])
             out.append(pts[i - 1][1] + t * (pts[i][1] - pts[i - 1][1]))
-    s["curves"] = [c for c in s["curves"] if c.get("name") != position] + \
-        [{"name": position, "freqs": [round(g, 2) for g in grid], "db": [round(v, 2) for v in out]}]
-    measure.save(session, s)
-    return {"measured": len(s["curves"])}
+    with _eq_lock(session):
+        s = _session(session)
+        _take_settings(s)
+        r = _keep_take(s, position, {"quality": {}, "curve": {"freqs": [round(g, 2) for g in grid],
+                                                              "db": [round(v, 2) for v in out]}}, "other")
+        measure.save(session, s)
+    return {**r, "measured": len(s["curves"])}
 
 
 @tool(WRITES_FILE)
 def eq_fit(session: str, bands: int = 6, low_hz: float | None = None, high_hz: float = 12000.0,
-           slope_db_per_octave: float = 0.0, max_boost_db: float = 3.0, ignore_positions: list[str] | None = None) -> dict:
-    """Average the measured positions and compute the correction: peaking filters, cuts first, boost at most
-    max_boost_db, narrow filters only below 300 Hz, nothing above high_hz or below the speakers' low limit,
-    nothing where the positions disagree. slope: the target's tilt (0 flat, -1 for a warmer speech curve).
-    Positions far from the others are reported: check them (mic too close to a wall or a speaker) and leave
-    them out with ignore_positions. Saves the proposal in the session; eq_apply writes it to the Core."""
-    from qsys_mcp import measure
-    return _fit_session(session, bands, low_hz, high_hz, slope_db_per_octave, max_boost_db, ignore_positions)
+           slope_db_per_octave: float = -0.5, max_boost_db: float = 3.0, ignore_positions: list[str] | None = None) -> dict:
+    """Average the measured positions and compute the correction: peaking filters, cuts first, the whole EQ
+    boosting at most max_boost_db and cutting at most 12 dB anywhere, narrow filters only below 300 Hz,
+    nothing above high_hz or below the speakers' low limit, less weight where the positions disagree.
+    slope: the target's tilt (-0.5 dB/octave, the usual gentle slope of a room; 0 flat; -1 warmer).
+    bands: at most the EQ's free bands (eq_apply leaves bands already in use alone). Positions far from the
+    others are reported: check them (mic against a wall or a speaker) and leave them out with
+    ignore_positions. Saves the proposal in the session; eq_apply writes it to the Core."""
+    with _eq_lock(session):
+        return _fit_session(session, bands, low_hz, high_hz, slope_db_per_octave, max_boost_db, ignore_positions)
 
 
 def _fit_session(session: str, bands: int = 6, low_hz: float | None = None, high_hz: float = 12000.0,
-                 slope_db_per_octave: float = 0.0, max_boost_db: float = 3.0, ignore_positions=None) -> dict:
+                 slope_db_per_octave: float = -0.5, max_boost_db: float = 3.0, ignore_positions=None) -> dict:
     from qsys_mcp import measure
     s = _session(session)
     curves = [c for c in s["curves"] if c["name"] not in set(ignore_positions or [])]
     if len(curves) < 2:
-        raise ValueError(f"{len(curves)} position(s) measured: at least 2, ideally 5 or more")
+        raise ValueError(f"{len(curves)} position(s) measured: at least 2, ideally 3 or more")
     avg = measure.average(curves)
-    low = low_hz or s.get("speaker_low_hz", 60.0)
+    low = low_hz or float(s.get("speaker_low_hz", 60.0))
     phone = any(c.get("mic") == "phone" for c in curves)
     max_cut = measure.MAX_CUT
     if phone:          # an uncalibrated phone mic: only its trusted band, gentler corrections
         low, high_hz = max(low, measure.PHONE_BAND[0]), min(high_hz, measure.PHONE_BAND[1])
         max_boost_db, max_cut = min(max_boost_db, 2.0), -8.0
-    fit = measure.fit(avg, n_bands=bands, low=low, high=high_hz, slope=slope_db_per_octave,
+    fit = measure.fit(avg, n_bands=max(1, min(int(bands), 16)), low=low, high=high_hz, slope=slope_db_per_octave,
                       spread=avg["spread_db"], max_boost=max_boost_db, max_cut=max_cut)
-    s["proposal"] = {**fit, "average": avg, "ignored": ignore_positions or []}
+    s["proposal"] = {**fit, "average": avg, "ignored": ignore_positions or [],
+                     "positions": [c["name"] for c in curves]}
     measure.save(session, s)
     return {"filters": fit["filters"], "rms_error_db": [fit["rms_error_before_db"], fit["rms_error_after_db"]],
+            "trusted_fraction": fit["trusted_fraction"],
             "positions": avg["positions"], "outliers": avg["outliers"], "eq_component": s["eq_component"],
             "range_hz": [low, high_hz], "average": {"freqs": avg["freqs"], "db": avg["db"]},
             "predicted": fit["predicted"], **({"phone_mic": "measured with a phone: corrections kept to "
@@ -1197,205 +1283,223 @@ def _fit_session(session: str, bands: int = 6, low_hz: float | None = None, high
                                                "listen before keeping them"} if phone else {})}
 
 
-_phone = None          # the phone page's server, while one runs
-
-
-@tool(PLAYS_SOUND)
-async def eq_phone(zone: str, eq_component: str, width_m: float | None = None, depth_m: float | None = None,
-                   positions: int = 6, speakers: list[dict] | None = None, output_device: str | int | None = None,
-                   speaker_low_hz: float = 60.0, port: int = 8443, open_qr: bool = True) -> dict:
-    """The whole assisted EQ from the user's phone (an iPhone is enough, no measurement mic): opens on this
-    PC a page with a QR code; the user scans it and does everything on the phone: tap a position on the
-    room's plan, Mesurer (the phone records while this PC plays the sweeps into Q-SYS, through
-    output_device: see eq_audio_devices), the next position, Calculer, Appliquer or Annuler. The phone and
-    this PC must be on the same network (simplest: the PC joins the iPhone's personal hotspot, its cable
-    stays on the Core). Levels: from -40 dBFS, raised by 6 dB by itself when a take is too quiet, never above
-    -10. Corrections stay within the phone mic's trusted band (100 Hz-8 kHz, -8/+2 dB). Applying needs the
-    qrc_* tools on the zone's Core (qrc_connect(..., allow_changes=True) on a real Core, which the user must
-    have asked for). The room's size and its speakers ({"x_m", "y_m"} from the front-left corner, the front
-    being the screen's wall) can be given here or set on the phone ("La salle": size, number of points, tap
-    the plan to place the speakers); points keep 1.5 m away from the speakers, and the phone shows how far
-    each point is from the left wall and from the front. Calling it again stops the previous page.
-    eq_phone_stop ends it."""
+async def _on_core(session: str, fn) -> dict:
+    """Run an EQ change on the Core with the session locked, saving it even when the change fails half-way."""
     import asyncio
-    import threading
-    import webbrowser
-    from qsys_mcp import eqphone, measure
-    global _phone
-    if _phone:
-        _phone.stop()
-        _phone = None
-    os.makedirs(EQ_DIR, exist_ok=True)
-    path = measure.session_path(EQ_DIR, zone)
-    if os.path.exists(path):
-        s = measure.load(path)
-    else:
-        s = {"zone": zone, "eq_component": eq_component, "size_m": None, "speakers": speakers or [],
-             "speaker_low_hz": speaker_low_hz, "count": positions, "positions": [], "curves": []}
-    if width_m and depth_m and not s["curves"]:
-        s["size_m"], s["count"] = [width_m, depth_m], positions
-        if speakers is not None:
-            s["speakers"] = speakers
-        s["positions"] = measure.grid(width_m, depth_m, positions, speakers=s.get("speakers"))
-    s.setdefault("phone", {"level_dbfs": -40.0, "seconds": 6.0, "repeats": 3, "lead_s": 3.0})
-    s["eq_component"] = eq_component
-    measure.save(path, s)
-    loop = asyncio.get_running_loop()
-    lock = threading.Lock()
-
-    def state():
-        x = measure.load(path)
-        prop = x.get("proposal") or {}
-        return {"zone": x["zone"], "size": x.get("size_m"), "positions": x["positions"],
-                "speakers": x.get("speakers", []), "count": x.get("count", len(x["positions"]) or 6),
-                "done": [c["name"] for c in x["curves"]], "level": x["phone"]["level_dbfs"],
-                "outliers": [o["position"] for o in (prop.get("average") or {}).get("outliers", [])],
-                "applied": bool((x.get("applied") or {}).get(x["eq_component"]))}
-
-    def play(pos):
-        x = measure.load(path)
-        if pos not in {p["name"] for p in x["positions"]}:
-            raise ValueError(f"point inconnu : {pos}")
-        if not lock.acquire(blocking=False):
-            raise ValueError("une mesure est déjà en cours")
-        p = x["phone"]
-        sw, _ = measure.sweep(p["seconds"], level_db=p["level_dbfs"])
-        sig = measure.train(sw, p["repeats"], lead_s=p["lead_s"])
-
-        def run():
-            try:
-                measure.play(sig, output_device)
-            finally:
-                lock.release()
-        threading.Thread(target=run, daemon=True).start()
-        return round(len(sig) / measure.FS, 1)
-
-    def upload(pos, wav):
-        x = measure.load(path)
-        p = x["phone"]
-        out = measure.from_recording(wav, p["level_dbfs"], p["seconds"], p["repeats"], p["lead_s"])
-        q = out["quality"]
-        advice = None
-        if q.get("clipped"):
-            p["level_dbfs"] -= 6
-            advice = f"saturé : je baisse de 6 dB ({p['level_dbfs']:g} dBFS), refais la mesure"
-        elif "curve" not in out:
-            advice = "balayage pas entendu : le son sort-il bien dans la salle ? Vérifie la sortie du PC et le Q-SYS"
-        elif q.get("snr_db", 99) < 20:
-            if p["level_dbfs"] <= -16:
-                p["level_dbfs"] += 6
-                advice = f"trop faible : je monte de 6 dB ({p['level_dbfs']:g} dBFS), refais la mesure"
-            else:
-                advice = "trop faible même au maximum prévu : monte le volume de la salle, puis refais"
-        if advice:
-            measure.save(path, x)
-            return {"kept": False, "advice": advice, **q}
-        x["curves"] = [c for c in x["curves"] if c.get("name") != pos] + [{"name": pos, **out["curve"], **q, "mic": "phone"}]
-        measure.save(path, x)
-        warn = ("les 3 passages diffèrent : un réglage automatique du téléphone agit peut-être."
-                if q.get("takes_differ_db", 0) > 2 else None)
-        return {"kept": True, "warning": warn, **q}
-
-    def setup(body):
-        x = measure.load(path)
-        w, d, n = float(body["width"]), float(body["depth"]), int(body.get("count", 6))
-        if not (2 <= w <= 200 and 2 <= d <= 200 and 2 <= n <= 12):
-            raise ValueError("salle de 2 à 200 m, 2 à 12 points")
-        spk = [{"x_m": round(float(p["x_m"]), 2), "y_m": round(float(p["y_m"]), 2)} for p in body.get("speakers", [])][:16]
-        changed = x.get("size_m") != [w, d] or x.get("speakers", []) != spk or x.get("count") != n
-        if changed and x["curves"] and not body.get("reset"):
-            raise ValueError("des points sont déjà mesurés : confirme pour tout recommencer")
-        if changed:
-            x.update({"size_m": [w, d], "count": n, "speakers": spk, "positions": measure.grid(w, d, n, speakers=spk),
-                      "curves": [], "proposal": None})
-            measure.save(path, x)
-        return state()
-
-    def fit():
-        bands = 6
-        try:                    # as many filters as the zone's EQ has bands, when the Core answers
-            bands = asyncio.run_coroutine_threadsafe(measure.eq_layout(qrc, measure.load(path)["eq_component"]),
-                                                     loop).result(10)["bands"]
-        except Exception:
-            pass
-        r = _fit_session(path, bands=min(bands, 8))
-        r["outliers"] = [o["position"] for o in r["outliers"]]
-        return r
-
-    def on_core(coro_fn):
-        _check_write()
-        x = measure.load(path)
-        r = asyncio.run_coroutine_threadsafe(coro_fn(x), loop).result(60)
-        measure.save(path, x)
-        return r
-
-    def apply():
-        def go(x):
-            if not x.get("proposal"):
-                raise ValueError("calcule d'abord")
-            return measure.eq_apply(qrc, x["eq_component"], x["proposal"]["filters"], x)
-        return on_core(go)
-
-    def revert():
-        return on_core(lambda x: measure.eq_revert(qrc, x["eq_component"], x))
-
-    _phone = eqphone.PhoneServer({"state": state, "setup": setup, "play": play, "upload": upload, "fit": fit,
-                                  "apply": apply, "revert": revert}, port=port, folder=EQ_DIR)
-    qr = os.path.join(EQ_DIR, "eq-phone.html")
-    with open(qr, "w", encoding="utf-8") as fh:
-        fh.write(eqphone.qr_page(_phone.url, zone, [_phone.url_for(a) for a in _phone.ips[1:]]))
-    if open_qr:
-        webbrowser.open("file:///" + qr.replace("\\", "/"))
-    return {"url": _phone.url, "other_addresses": _phone.ips[1:], "qr_page": qr, "session": path,
-            "positions": s["positions"],
-            "tell_the_user": "scan the QR code on the PC with the iPhone's camera (same network as the PC); "
-                             "the first time, Safari warns the connection isn't private: Show details, "
-                             "visit this website. Then everything is on the phone."}
-
-
-@tool(APP_SAFE)
-def eq_phone_stop() -> dict:
-    """Close the phone page started by eq_phone (the session file stays)."""
-    global _phone
-    if not _phone:
-        return {"stopped": False}
-    _phone.stop()
-    _phone = None
-    return {"stopped": True}
+    from qsys_mcp import measure
+    _check_write()
+    lock = _eq_lock(session)
+    key = os.path.abspath(session)
+    if key in _eq_busy:
+        raise ValueError("a change of this EQ is already running")
+    _eq_busy.add(key)
+    while not lock.acquire(blocking=False):            # taken and released on this (the event loop's) thread
+        await asyncio.sleep(0.05)
+    try:
+        s = _session(session)
+        try:
+            return await asyncio.wait_for(fn(s, lambda x: measure.save(session, x)), 30)
+        finally:
+            measure.save(session, s)
+    finally:
+        lock.release()
+        _eq_busy.discard(key)
 
 
 @tool(LIVE_WRITE)
 async def eq_apply(session: str, component: str | None = None) -> dict:
     """Write the eq_fit proposal into the zone's parametric EQ on the Core the qrc_* tools point at (a real
-    Core needs qrc_connect(..., allow_changes=True), which the user must have asked for). What the EQ held
-    before is kept in the session the first time, for eq_revert. Then measure one or two positions again
-    to check."""
+    Core needs qrc_connect(..., allow_changes=True), which the user must have asked for; check that host is
+    the room's Core, not the emulator). Only the EQ's free bands are used (bypassed or flat when first
+    changed); what it held is saved in the session before anything is written, for eq_revert. Measurements
+    made afterwards are checks, kept apart from the fit."""
     from qsys_mcp import measure
-    _check_write()
-    s = _session(session)
-    if not s.get("proposal"):
-        raise ValueError("no proposal yet: call eq_fit first")
-    out = await measure.eq_apply(qrc, component or s["eq_component"], s["proposal"]["filters"], s)
-    measure.save(session, s)
-    return out
+
+    async def go(s, save):
+        if not s.get("proposal"):
+            raise ValueError("no proposal yet (or new measurements since): call eq_fit first")
+        return await measure.eq_apply(qrc, component or s["eq_component"], s["proposal"]["filters"], s, save)
+    return await _on_core(session, go)
 
 
 @tool(LIVE_WRITE)
 async def eq_revert(session: str, component: str | None = None) -> dict:
     """Put the zone's EQ back as it was before eq_apply (values kept in the session)."""
     from qsys_mcp import measure
-    _check_write()
-    s = _session(session)
-    out = await measure.eq_revert(qrc, component or s["eq_component"], s)
-    measure.save(session, s)
-    return out
+
+    async def go(s, save):
+        return await measure.eq_revert(qrc, component or s["eq_component"], s)
+    return await _on_core(session, go)
+
+
+_phone = None          # the phone page's server, while one runs
+
+
+@tool(PLAYS_SOUND)
+async def eq_phone(zone: str, eq_component: str, width_m: float | None = None, depth_m: float | None = None,
+                   positions: int | None = None, speakers: list[dict] | None = None,
+                   output_device: str | int | None = None, speaker_low_hz: float = 60.0, port: int = 8443,
+                   open_qr: bool = True) -> dict:
+    """The whole assisted EQ from the user's phone (an iPhone is enough, no measurement mic): opens on this
+    PC a page with a QR code; the user scans it and does everything on the phone: the room's size and its
+    speakers (or give them here), tap a position, Mesurer (the phone records while this PC plays the sweeps
+    into Q-SYS through output_device: see eq_audio_devices), the next positions, Calculer, Appliquer or
+    Annuler. The phone and this PC must be on the same network (simplest: the PC joins the iPhone's personal
+    hotspot, its cable stays on the Core). Levels move by 6 dB by themselves (from -40, never above -10
+    dBFS). Corrections stay within the phone mic's trusted band (100 Hz-8 kHz, -8/+2 dB). Applying needs
+    the qrc_* tools on the zone's Core (qrc_connect(..., allow_changes=True) on a real Core, which the user
+    must have asked for). The page stops after 3 hours without use; eq_phone_stop ends it."""
+    import asyncio
+    from qsys_mcp import eqphone, measure
+    global _phone
+    if _phone:
+        await asyncio.to_thread(_phone.stop)
+        _phone = None
+    measure.check_output(output_device)
+    os.makedirs(EQ_DIR, exist_ok=True)
+    path = measure.session_path(EQ_DIR, zone)
+    lock = _eq_lock(path)
+    with lock:
+        s = measure.load(path) if os.path.exists(path) else {
+            "zone": zone, "eq_component": eq_component, "size_m": None, "speakers": [], "speaker_low_hz": speaker_low_hz,
+            "count": 3, "positions": [], "curves": []}
+        s["eq_component"] = eq_component
+        if width_m and depth_m and not s["curves"]:
+            n = positions or measure.auto_count(width_m, depth_m)
+            spk = speakers if speakers is not None else s.get("speakers", [])
+            s.update({"size_m": [width_m, depth_m], "count": n, "speakers": spk,
+                      "positions": measure.grid(width_m, depth_m, n, speakers=spk)})
+        _take_settings(s)
+        measure.save(path, s)
+    loop = asyncio.get_running_loop()
+    playing = {"error": None, "lock": __import__("threading").Lock()}
+
+    def state():
+        with lock:
+            x = measure.load(path)
+        prop = x.get("proposal") or {}
+        return {"zone": x["zone"], "size": x.get("size_m"), "positions": x["positions"],
+                "speakers": x.get("speakers", []), "count": x.get("count", 3),
+                "done": [c["name"] for c in x["curves"]], "checks": [c["name"] for c in x.get("checks", [])],
+                "level": x["phone"]["level_dbfs"], "proposal": bool(prop),
+                "outliers": [o["position"] for o in (prop.get("average") or {}).get("outliers", [])],
+                "applied": bool((x.get("applied") or {}).get(x["eq_component"])), "core": getattr(qrc, "host", "")}
+
+    def setup(body):
+        try:
+            w, d = float(body["width"]), float(body["depth"])
+            n = int(body.get("count") or measure.auto_count(w, d))
+            spk = [{"x_m": round(float(p["x_m"]), 2), "y_m": round(float(p["y_m"]), 2)} for p in body.get("speakers", [])][:16]
+        except (TypeError, ValueError, KeyError):
+            raise ValueError("largeur et profondeur en mètres, par exemple 8,5") from None
+        if not (2 <= w <= 200 and 2 <= d <= 200 and 2 <= n <= 12):
+            raise ValueError("salle de 2 à 200 m, 2 à 12 points")
+        with lock:
+            x = measure.load(path)
+            changed = x.get("size_m") != [w, d] or x.get("speakers", []) != spk or x.get("count") != n
+            if changed and (x["curves"] or x.get("checks")) and not body.get("reset"):
+                raise ValueError("des points sont déjà mesurés : confirme pour tout recommencer")
+            if changed:
+                x.update({"size_m": [w, d], "count": n, "speakers": spk, "positions": measure.grid(w, d, n, speakers=spk),
+                          "curves": [], "checks": [], "proposal": None})
+                measure.save(path, x)
+        return state()
+
+    def play(pos):
+        with lock:
+            x = measure.load(path)
+            if pos not in {p["name"] for p in x["positions"]}:
+                raise ValueError(f"point inconnu : {pos}")
+            p = _take_settings(x)
+        if not playing["lock"].acquire(blocking=False):
+            raise ValueError("une mesure est déjà en cours")
+        sig = _train(p)
+        playing["error"] = None
+
+        def run():
+            try:
+                measure.play(sig, output_device)
+            except Exception as e:                       # shown on the phone with the upload's answer
+                playing["error"] = str(e) or type(e).__name__
+            finally:
+                playing["lock"].release()
+        __import__("threading").Thread(target=run, daemon=True).start()
+        return round(len(sig) / measure.FS, 1)
+
+    def upload(pos, wav):
+        with playing["lock"]:                            # the PC has finished playing
+            pass
+        if playing["error"]:
+            return {"kept": False, "advice": "le PC n'a pas pu jouer le son : " + playing["error"]}
+        with lock:
+            x = measure.load(path)
+            p = _take_settings(x)
+        out = _analyze(p, path=wav)
+        with lock:
+            x = measure.load(path)
+            _take_settings(x)
+            r = _keep_take(x, pos, out, "phone", french=True)
+            measure.save(path, x)
+        return r
+
+    def fit():
+        bands = 6
+        try:                    # as many filters as the zone's EQ has free bands, when the Core answers
+            async def layout():
+                lay = await measure.eq_layout(qrc, measure.load(path)["eq_component"])
+                before = (measure.load(path).get("before") or {}).get(measure.load(path)["eq_component"])
+                vals = before or {k: v.get("Value") for k, v in lay["rows"].items()}
+                return len(measure.free_bands(vals, lay["bands"]))
+            bands = asyncio.run_coroutine_threadsafe(layout(), loop).result(10) or bands
+        except Exception:
+            pass
+        with lock:
+            r = _fit_session(path, bands=min(bands, 8))
+        r["outliers"] = [o["position"] for o in r["outliers"]]
+        return r
+
+    def on_core(name):
+        fut = asyncio.run_coroutine_threadsafe((eq_apply if name == "apply" else eq_revert)(path), loop)
+        try:
+            return fut.result(45)
+        except TimeoutError:
+            fut.cancel()
+            raise ValueError("le Q-SYS ne répond pas (QRC) : vérifie la connexion au Core") from None
+
+    _phone = await asyncio.to_thread(
+        eqphone.PhoneServer, {"state": state, "setup": setup, "play": play, "upload": upload, "fit": fit,
+                              "apply": lambda: on_core("apply"), "revert": lambda: on_core("revert")},
+        port=port, folder=EQ_DIR)
+    qr = os.path.join(EQ_DIR, "eq-phone.html")
+    with open(qr, "w", encoding="utf-8") as fh:
+        fh.write(eqphone.qr_page(_phone.url, zone, [_phone.url_for(a) for a in _phone.ips[1:]]))
+    if open_qr:
+        import pathlib
+        import webbrowser
+        webbrowser.open(pathlib.Path(qr).resolve().as_uri())
+    return {"url": _phone.url, "other_addresses": _phone.ips[1:], "qr_page": qr, "session": path,
+            "positions": measure.load(path)["positions"], "qrc_host": getattr(qrc, "host", ""),
+            "tell_the_user": "scan the QR code on the PC with the iPhone's camera (same network as the PC); "
+                             "the first time, Safari warns the connection isn't private: Show details, "
+                             "visit this website. Then everything is on the phone."}
+
+
+@tool(APP_SAFE)
+async def eq_phone_stop() -> dict:
+    """Close the phone page started by eq_phone (the session file stays)."""
+    import asyncio
+    global _phone
+    if not _phone:
+        return {"stopped": False}
+    await asyncio.to_thread(_phone.stop)
+    _phone = None
+    return {"stopped": True}
 
 
 @tool(WRITES_FILE)
 def eq_page(session: str, out_path: str | None = None) -> dict:
     """Write the session's page (HTML, refreshes every 5 s): the zone's plan with the positions done, to do
-    and to check, the curves and the proposed filters. Open it on a phone or a laptop while walking the mic
-    around a big room. Default: next to the session file."""
+    and to check, the curves and the proposed filters. Default: next to the session file."""
     from qsys_mcp import measure
     out = out_path or session.rsplit(".", 1)[0] + ".html"
     with open(out, "w", encoding="utf-8") as fh:

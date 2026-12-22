@@ -159,7 +159,8 @@ def _training(brief: dict, words: dict):
         base["wires"] += [[f"FLEX_IN.out.{ch}", f"AEC.in.{i}", f"Mic {i}"], [f"AEC.out.{i}", f"AMX.in.{i}", f"Mic {i} AEC"]]
     cam = {"name": brief.get("camera_name", words["camera"]),
            **{"driver": "visca", "host": "192.168.1.60"}, **(brief.get("camera") or {})}
-    spec, logic, summary, roles = _meeting({**brief, "mics": "core", "mic_inputs": mics[:2], "speakers": spk}, words)
+    spec, logic, summary, roles = _meeting({**brief, "mics": "core", "mic_inputs": (mics * 2)[:2], "speakers": spk},
+                                                  words)     # its audio is replaced below
     spec.pop("include")
     spec["components"] = base["components"] + spec["components"]
     spec["wires"] = base["wires"]
@@ -267,7 +268,10 @@ def _paging(brief: dict, words: dict):
               "properties": {"multi_channel_type": 1, "multi_channel_count": 1, "max_gain": 0, "min_gain": -100},
               "values": {"gain": 0, "mute": True}, "note": "Closed until the Page button\nis held."},
              {"name": "DUCK", "class": "priority_ducker", "zone": "PAGING", "label": "Ducker", "properties": {"n_channels": 1},
-              "values": {"threshold_level": -40, "depth": 20}, "note": "Music down 20 dB\nwhile the page speaks."},
+              # a Priority Ducker also mixes its Priority input into its outputs: at -100 dB the page
+              # reaches only the zones chosen on ZONES, never every zone through the music
+              "values": {"threshold_level": -40, "depth": 20, "priority_gain": -100},
+              "note": "Music down 20 dB\nwhile the page speaks.\nPriority Gain -100: the page\nonly goes through ZONES."},
              {"name": "ZONES", "class": "mixer", "zone": "PAGING", "label": f"Zones\n2 x {n}",
               "properties": {"n_inputs": 2, "n_stereo_inputs": 0, "n_outputs": n, "n_stereo_outputs": 0,
                              "input_bank_strategy": 0, "output_bank_strategy": 0, "crosspoint_mute": True,

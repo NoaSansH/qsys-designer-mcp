@@ -262,8 +262,12 @@ R.extras.forEach((sec) => {
     b.innerHTML = '<span class="ic">' + svg(x.icon, 24) + "</span>"; b.append(el("span", null, x.label));
     const st = x.status ? el("small", "dev") : null; if (st) b.append(st);
     if (x.momentary) {          // held down: the call is open while the finger stays on it
-      b.addEventListener("pointerdown", () => send(x.control, 1));
-      ["pointerup", "pointerleave", "pointercancel"].forEach((e) => b.addEventListener(e, () => { if (S[x.control] && S[x.control].Bool) send(x.control, 0); }));
+      let held = false;         // our own press: released even if the Core's answer hasn't come back yet
+      const release = () => { if (held) { held = false; send(x.control, 0); } };
+      b.addEventListener("pointerdown", (e) => { held = true; try { b.setPointerCapture(e.pointerId); } catch (_) {} send(x.control, 1); });
+      ["pointerup", "pointercancel", "lostpointercapture"].forEach((e) => b.addEventListener(e, release));
+      b.addEventListener("contextmenu", (e) => e.preventDefault());       // a long press doesn't open a menu
+      window.addEventListener("blur", release); document.addEventListener("visibilitychange", release);
     } else b.addEventListener("click", () => send(x.control, (S[x.control] && S[x.control].Bool) ? 0 : 1));
     grid.append(b); extraUi.push({ x, b, st });
   });

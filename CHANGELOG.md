@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.10.2 (2026-12-22)
+
+Everything re-read by three independent reviews (EQ maths, iPhone page and server, room script), then fixed and tested.
+
+- **Paging**: a Priority Ducker also mixes its Priority input into its outputs, so a page reached every zone through the music. Its Priority Gain is now -100 dB (room `paging` and template `paging_bgm`): the page only goes to the zones chosen.
+- **Assisted EQ**:
+  - a recording with no sweep in it (noise, silence, a hum) is refused; the sweeps must be where they were played, with silence before the first one;
+  - a tap at the start no longer looks like clipping or hides the room's noise: clipping and level are measured inside the sweeps;
+  - takes that differ (the phone changing its gain) are refused, and three or more takes are combined with a median;
+  - only the free bands of the zone's EQ are used, so a tuning already there is kept; the old values are saved before anything is written, and `eq_revert` puts them back;
+  - the whole correction is checked at every frequency against the limits, NaN and wrong ranges are refused, and the low end is more accurate.
+- **iPhone page**:
+  - decimal comma accepted (8,5 m);
+  - a certificate that follows Apple's rules, kept between sessions;
+  - one slow phone can no longer block the server; a busy port moves to the next one;
+  - the screen stays on during a measure;
+  - errors are in French (micro refusé, PC injoignable);
+  - a result that no longer matches the measures is hidden;
+  - the server stops by itself after 3 hours unused.
+- **Room script**:
+  - the camera keeps the person who talks on screen and goes back wide after the silence, checked 10 times a second; turning follow off cancels everything pending;
+  - Sony Bravia: an "OK" answer is no longer read as "off";
+  - PJLink: password digest on the first command only, refused password shown;
+  - Extron: waits for the login, and a wrong password isn't tried again and again;
+  - commands to a device are spaced and the latest one wins; the input is sent again once a screen has started;
+  - the Off mode always mutes mics and sound;
+  - a wall sensor is read at start, wins over buttons and modes, and can be inverted; opening a wall gives the joined room the same volume and mute;
+  - strings with control characters are written safely;
+  - inputs of screens and cameras must be numbers.
+- **Panels**: a held button (Appel) is always released, even if the Core is slow to answer.
+- **Designer**:
+  - a Designer pid reused by Windows is no longer taken for one the tools launched;
+  - a check closes only the window it opened.
+- `site_check` puts each room back in the mode it was in; `training` works with one mic; level listening reads meters only.
+
 ## 0.10.1 (2026-12-22)
 
 - **Assisted EQ from an iPhone, one page** (`eq_phone`): the PC shows a QR code; on the phone, one page served by the MCP over HTTPS on the local network (its own certificate) does it all: the room's size, the screen at the front and the speakers placed with a finger (points keep 1.5 m away from them, and the page says how far each one is from the left wall and the screen), tap a position on the plan, Mesurer (the phone's mic records, without echo cancelling, noise reduction or automatic gain, while the PC plays the sweeps), Calculer, Appliquer or Annuler. Levels go up or down by 6 dB by themselves when a take is too quiet or clipped. The phone and the PC need the same network (the PC can join the iPhone's hotspot). `eq_phone_stop` closes it.

@@ -235,7 +235,7 @@ async def deliver(designer, emulator, path: str, spec: dict | None = None, overw
 
     if in_designer:
         try:
-            await asyncio.to_thread(designer.open_design, path, discard_changes)
+            opened = await asyncio.to_thread(designer.open_design, path, discard_changes)
             chk = await asyncio.to_thread(designer.check_design)
             stages["designer_check"] = {"passed": chk.get("passed"), "errors": len(chk.get("errors", [])),
                                         "warnings": len(chk.get("warnings", []))}
@@ -243,7 +243,8 @@ async def deliver(designer, emulator, path: str, spec: dict | None = None, overw
                 findings.append(finding("blocking", "designer_check", e))
             for w in chk.get("warnings", []):
                 findings.append(finding("warning", "designer_check", w))
-            await asyncio.to_thread(designer.close_designs, True)
+            # only the window opened for this check: nothing was edited in it, so nothing is lost
+            await asyncio.to_thread(designer.close_designs, True, False, [opened["pid"]] if opened.get("pid") else None)
         except Exception as e:
             findings.append(finding("blocking", "designer_check", f"Designer's Check Design could not run: {e}"))
 
@@ -276,7 +277,8 @@ async def deliver(designer, emulator, path: str, spec: dict | None = None, overw
                                                     f"{f.get('string') if f.get('string') not in (None, '') else f['got']}"))
                 finally:
                     await asyncio.to_thread(designer.stop)
-                    await asyncio.to_thread(designer.close_designs, True)
+                    pid = run.get("pid")                           # the test copy's window only
+                    await asyncio.to_thread(designer.close_designs, True, False, [pid] if pid else None)
         except Exception as e:
             findings.append(finding("blocking", "emulation", f"emulation failed: {e}"))
     else:

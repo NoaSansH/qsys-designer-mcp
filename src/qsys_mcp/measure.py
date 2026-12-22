@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 import time
 
 try:
@@ -57,14 +58,25 @@ def sweep(seconds: float = 6.0, f1: float = F_LO, f2: float = F_HI, fs: int = FS
 
 # ---- 2. one position -----------------------------------------------------------------------------
 
-def impulse(recorded, inverse):
+def pre_window(seconds: float, f1: float = F_LO, f2: float = F_HI) -> float:
+    """Seconds kept before the impulse's peak: 50 ms (an earlier direct sound when a later arrival is louder,
+    and the deconvolution's own pre-ringing at the band edges), never reaching the 2nd harmonic's response,
+    which sits seconds * ln 2 / ln(f2/f1) earlier."""
+    return min(0.05, 0.4 * seconds * math.log(2) / math.log(f2 / f1))
+
+
+def _window(ir, peak: int, pre: int, post: int):
+    return ir[max(0, peak - pre):peak + post]
+
+
+def impulse(recorded, inverse, pre_s: float = 0.05):
     """Impulse response from a recorded sweep (linear part, the distortion lands before it)."""
     _need_numpy()
     n = len(recorded) + len(inverse)
     nfft = 1 << (n - 1).bit_length()
     ir = np.fft.irfft(np.fft.rfft(recorded, nfft) * np.fft.rfft(inverse, nfft), nfft)
     peak = int(np.argmax(np.abs(ir)))
-    return ir[peak - int(0.005 * FS):peak + int(0.5 * FS)] if peak > int(0.005 * FS) else ir[:int(0.5 * FS)]
+    return _window(ir, peak, int(pre_s * FS), int(0.5 * FS))
 
 
 def bands(per_octave: int = 12, f1: float = F_LO, f2: float = F_HI) -> list[float]:
@@ -103,18 +115,27 @@ def quality(recorded, noise=None) -> dict:
 # ---- 3. several positions -------------------------------------------------------------------------
 
 def average(curves: list[dict], outlier_db: float = 6.0) -> dict:
-    """Power average of the positions' curves (each normalized at 1 kHz), and the positions far from it."""
+    """Power average of the positions' curves (each normalized over 500 Hz-2 kHz), and the positions far from
+    the others (each compared with the average of the others)."""
     _need_numpy()
     if not curves:
         raise ValueError("no measurement yet")
     freqs = curves[0]["freqs"]
-    i1k = int(np.argmin(abs(np.array(freqs) - 1000)))
-    norm = [np.array(c["db"]) - c["db"][i1k] for c in curves]
+    fa = np.array(freqs)
+    ref_band = (fa >= 500) & (fa <= 2000)
+    for c in curves:
+        if len(c["db"]) != len(freqs) or not np.all(np.isfinite(c["db"])):
+            raise ValueError(f"position {c.get('name')}: curve not on the common grid or not finite")
+    norm = [np.array(c["db"]) - np.mean(np.array(c["db"])[ref_band]) for c in curves]
     mean = 10 * np.log10(np.mean([10 ** (x / 10) for x in norm], axis=0))
-    mid = [(250 <= f <= 8000) for f in freqs]
+    mid = (fa >= 250) & (fa <= 8000)
     outliers = []
     for k, x in enumerate(norm):
-        dev = float(np.sqrt(np.mean(np.square((x - mean)[mid]))))
+        others = [y for j, y in enumerate(norm) if j != k]
+        if not others:
+            break
+        rest = 10 * np.log10(np.mean([10 ** (y / 10) for y in others], axis=0))
+        dev = float(np.sqrt(np.mean(np.square((x - rest)[mid]))))
         if dev > outlier_db:
             outliers.append({"position": curves[k].get("name", k + 1), "rms_deviation_db": round(dev, 1)})
     spread = np.std(norm, axis=0) if len(norm) > 1 else np.zeros(len(freqs))
@@ -148,17 +169,25 @@ def q_to_octaves(q: float) -> float:
 def fit(curve: dict, n_bands: int = 6, low: float = 60.0, high: float = HIGHEST, slope: float = 0.0,
         spread: list[float] | None = None, max_boost: float = MAX_BOOST, max_cut: float = MAX_CUT) -> dict:
     """Peaking filters that bring the curve towards the target between low and high: the largest error first,
-    each filter's gain and width then refined. Boost at most max_boost; narrow filters only below 300 Hz;
-    where positions disagree by more than 3 dB (spread), the error isn't corrected."""
+    each filter's gain and width then refined. The whole EQ boosts at most max_boost and cuts at most
+    max_cut anywhere (not only inside the range); narrow filters only below 300 Hz; where positions disagree
+    (spread), the error counts less: 3 dB of spread halves its weight."""
     _need_numpy()
-    f = np.array(curve["freqs"])
-    meas = np.array(curve["db"])
+    f = np.array(curve["freqs"], dtype=float)
+    meas = np.array(curve["db"], dtype=float)
+    if not np.all(np.isfinite(meas)):
+        raise ValueError("the measured curve has values that aren't numbers")
+    if not (0 < low < high):
+        raise ValueError(f"empty frequency range {low:g}-{high:g} Hz")
     sel = (f >= low) & (f <= high)
-    ref = meas[sel].mean()
+    if sel.sum() < 8:
+        raise ValueError(f"too few points between {low:g} and {high:g} Hz")
+    ref = float(np.median(meas[sel]))                          # one deep hole doesn't pull everything down
     err = meas - ref - np.array(target(list(f), slope))       # + : too loud
     weight = sel.astype(float)
     if spread is not None:
-        weight *= (np.array(spread) <= 3.0)
+        sp = np.nan_to_num(np.array(spread, dtype=float), nan=99.0)
+        weight /= 1 + (sp / 3.0) ** 2
     filters, eq = [], np.zeros_like(f)
 
     def cost(e):
@@ -176,7 +205,8 @@ def fit(curve: dict, n_bands: int = 6, low: float = 60.0, high: float = HIGHEST,
             for g in (g0 * s for s in (1.15, 1.0, 0.85, 0.7, 0.5)):
                 g = float(np.clip(g, max_cut, max_boost))
                 shape = peaking_db(f, f0, g, q)
-                if np.max((eq + shape)[sel]) > max_boost + 0.05:   # the whole EQ never boosts more than that
+                total = eq + shape                                  # the whole EQ, at every frequency
+                if np.max(total) > max_boost + 0.05 or np.min(total) < max_cut - 0.05:
                     continue
                 c = cost(err + eq + shape)
                 if best is None or c < best[0]:
@@ -187,20 +217,28 @@ def fit(curve: dict, n_bands: int = 6, low: float = 60.0, high: float = HIGHEST,
         _, g, q = best
         filters.append({"frequency": round(f0, 1), "gain": round(g, 1), "q": q, "bandwidth": round(q_to_octaves(q), 3)})
         eq += peaking_db(f, f0, g, q)
-    before = float(np.sqrt(np.sum(weight * err ** 2) / max(weight.sum(), 1)))
-    after = float(np.sqrt(np.sum(weight * (err + eq) ** 2) / max(weight.sum(), 1)))
+    w = sel.astype(float)
+    before = float(np.sqrt(np.sum(w * err ** 2) / w.sum()))
+    after = float(np.sqrt(np.sum(w * (err + eq) ** 2) / w.sum()))
+    trusted = float(np.mean((weight[sel] if spread is not None else w[sel]) >= 0.5))
     return {"filters": filters, "rms_error_before_db": round(before, 2), "rms_error_after_db": round(after, 2),
+            "trusted_fraction": round(trusted, 2),
             "predicted": {"freqs": curve["freqs"], "db": [round(float(x), 2) for x in meas + eq]},
             "range_hz": [low, high], "target_slope_db_per_octave": slope}
 
 
-def eq_values(filters: list[dict], n_bands: int, use_q: bool = False) -> dict:
-    """The parametric EQ's controls for these filters; unused bands bypassed and flat."""
-    if len(filters) > n_bands:
-        raise ValueError(f"{len(filters)} filters for an EQ of {n_bands} bands")
+def eq_values(filters: list[dict], n_bands: int, use_q: bool = False, free: list[int] | None = None) -> dict:
+    """The parametric EQ's controls for these filters, written only into the `free` bands (default: all);
+    free bands left over are bypassed and flat; the others aren't touched."""
+    free = list(free) if free is not None else list(range(1, n_bands + 1))
+    if len(filters) > len(free):
+        raise ValueError(f"{len(filters)} filters for {len(free)} free bands of the EQ")
+    for x in filters:
+        if not all(math.isfinite(float(x[k])) for k in ("frequency", "gain", "q", "bandwidth")):
+            raise ValueError(f"filter with a value that isn't a number: {x}")
     out = {}
-    for i in range(1, n_bands + 1):
-        x = filters[i - 1] if i <= len(filters) else None
+    for j, i in enumerate(free):
+        x = filters[j] if j < len(filters) else None
         if x:
             out.update({f"frequency_{i}": x["frequency"], f"gain_{i}": x["gain"], f"bypass_{i}": False})
             out[f"q_factor_{i}" if use_q else f"bandwidth_{i}"] = x["q"] if use_q else x["bandwidth"]
@@ -222,9 +260,15 @@ def load(path: str) -> dict:
 
 def save(path: str, session: dict) -> None:
     session["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(session, fh, ensure_ascii=False, indent=1)
+    for attempt in range(20):                          # Windows: a reader (antivirus, indexer) may hold it
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.05 * (attempt + 1))
     os.replace(tmp, path)
 
 
@@ -274,6 +318,24 @@ def play_record(signal, output: int | str | None = None, input_: int | str | Non
     return rec[:, 0]
 
 
+def check_output(output: int | str | None = None, fs: int = FS) -> None:
+    """Refuse now, not after the user has walked to a position, an output that can't play the sweeps."""
+    try:
+        import sounddevice as sd
+    except ImportError:
+        raise ValueError("sounddevice isn't installed: pip install qsys-designer-mcp[measure]") from None
+    try:
+        sd.check_output_settings(device=output, samplerate=fs, channels=1, dtype="float32")
+    except Exception as e:
+        raise ValueError(f"this PC can't play on output {output!r} at {fs} Hz: {e}. See eq_audio_devices") from None
+
+
+def auto_count(width_m: float, depth_m: float) -> int:
+    """Positions for a room: enough to see what all seats share, few enough to be quick."""
+    a = width_m * depth_m
+    return 3 if a < 30 else 4 if a < 80 else 6 if a < 200 else 8
+
+
 def play(signal, output: int | str | None = None, fs: int = FS) -> None:
     """Play only (the mic is a phone recording on its own)."""
     import sounddevice as sd
@@ -298,44 +360,51 @@ PHONE_BAND = (100.0, 8000.0)       # Hz: where a phone's mic, uncalibrated, is t
 
 
 def read_audio(path: str) -> tuple:
-    """(mono samples as float, sample rate) from a WAV file (any recorder), or from m4a / caf / mp3 / aac
-    (iPhone Voice Memos...) when PyAV is installed (pip install qsys-designer-mcp[measure])."""
+    """(samples of the first channel as float, sample rate) from a WAV file (16, 24 or 32-bit integer), or
+    from anything else PyAV reads (float WAV, m4a / caf / mp3 / aac from iPhone Voice Memos...). Only one
+    channel: two mics of a phone summed make a comb filter."""
     _need_numpy()
     if path.lower().endswith(".wav"):
         import wave
-        with wave.open(path, "rb") as w:
-            ch, width, fs, n = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
-            raw = w.readframes(n)
-        if width == 2:
-            x = np.frombuffer(raw, "<i2").astype(float) / 32768
-        elif width == 3:
-            b = np.frombuffer(raw, np.uint8).reshape(-1, 3).astype(np.int32)
-            x = ((b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16)) << 8 >> 8).astype(float) / 8388608
-        elif width == 4:
-            x = np.frombuffer(raw, "<i4").astype(float) / 2147483648
-        else:
-            raise ValueError(f"{path}: {8 * width}-bit WAV not supported")
-        return x.reshape(-1, ch).mean(axis=1), fs
+        try:
+            with wave.open(path, "rb") as w:
+                ch, width, fs, n = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+                raw = w.readframes(n)
+            if width == 2:
+                x = np.frombuffer(raw, "<i2").astype(float) / 32768
+            elif width == 3:
+                b = np.frombuffer(raw, np.uint8).reshape(-1, 3).astype(np.int32)
+                x = ((b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16)) << 8 >> 8).astype(float) / 8388608
+            elif width == 4:
+                x = np.frombuffer(raw, "<i4").astype(float) / 2147483648
+            else:
+                raise wave.Error(f"{8 * width}-bit")
+            return x.reshape(-1, ch)[:, 0], fs
+        except (wave.Error, EOFError, ValueError):
+            pass                                   # float WAV or odd header: PyAV below
     try:
         import av
     except ImportError:
-        raise ValueError(f"{path}: only WAV can be read without PyAV; pip install qsys-designer-mcp[measure], "
-                         "or share the recording as WAV") from None
+        raise ValueError(f"{path}: can't read it without PyAV (pip install qsys-designer-mcp[measure]); "
+                         "share the recording as 16-bit WAV") from None
     with av.open(path) as f:
-        stream = f.audio.streams[0] if hasattr(f, "audio") else f.streams.audio[0]
+        stream = f.streams.audio[0]
         fs = stream.rate
         chunks = []
         for frame in f.decode(stream):
-            a = frame.to_ndarray().astype(float)
+            a = frame.to_ndarray()
             if a.ndim == 2 and frame.format.is_planar:
-                a = a.mean(axis=0)
+                a = a[0]
             elif a.ndim == 2:
-                a = a.reshape(-1, len(frame.layout.channels)).mean(axis=1)
+                a = a.reshape(-1, len(frame.layout.channels))[:, 0]
+            a = a.astype(float)
             if frame.format.name.startswith("s16"):
                 a = a / 32768
             elif frame.format.name.startswith("s32"):
                 a = a / 2147483648
             chunks.append(a.ravel())
+    if not chunks:
+        raise ValueError(f"{path}: no sound in the file")
     return np.concatenate(chunks), fs
 
 
@@ -347,51 +416,95 @@ def resample(x, fs_in: int, fs_out: int = FS):
     n_out = int(round(len(x) * fs_out / fs_in))
     spec = np.fft.rfft(x)
     out = np.zeros(n_out // 2 + 1, dtype=complex)
-    k = min(len(spec), len(out))
+    k = min(len(spec), len(out)) - 1                      # Nyquist bin of the shorter side left out
     out[:k] = spec[:k]
     return np.fft.irfft(out, n_out) * (n_out / len(x))
 
 
-def impulses(recorded, inverse, expected: int, sweep_len: int, fs: int = FS) -> list:
-    """The impulse responses of the sweeps found in a long recording (one per take), in time order."""
-    _need_numpy()
-    n = len(recorded) + len(inverse)
-    nfft = 1 << (n - 1).bit_length()
-    full = np.fft.irfft(np.fft.rfft(recorded, nfft) * np.fft.rfft(inverse, nfft), nfft)[:n]
-    env = np.abs(full)
-    found, work = [], env.copy()
-    for _ in range(expected):
-        k = int(np.argmax(work))
-        if not found or work[k] > 0.3 * env[found[0]]:
-            found.append(k)
-        work[max(0, k - sweep_len // 2):k + sweep_len // 2] = 0
-    pre, post = int(0.005 * fs), int(0.5 * fs)
-    return [full[max(0, k - pre):k + post] for k in sorted(found)]
+def _rms(a) -> float:
+    return float(np.sqrt(np.mean(np.square(a)))) if len(a) else 0.0
 
 
-def from_recording(path: str, level_db: float, seconds: float, repeats: int, lead_s: float = 3.0) -> dict:
-    """A position's curve from a phone recording of train(): each take deconvolved, the takes power-averaged;
-    with the recording's quality (clipping, signal-to-noise against the lead silence, takes found, how much the
-    takes differ: a phone's automatic gain shows there)."""
+def from_recording(path: str, level_db: float, seconds: float, repeats: int, lead_s: float = 3.0,
+                   gap_s: float = 2.0, f1: float = F_LO) -> dict:
+    """analyze() of an audio file."""
     x, fs = read_audio(path)
+    return analyze(x, fs, level_db, seconds, repeats, gap_s, f1)
+
+
+def analyze(x, fs: int, level_db: float, seconds: float, repeats: int, gap_s: float = 2.0, f1: float = F_LO) -> dict:
+    """A position's curve from a recording of train(): the takes are found where the schedule puts them
+    (each seconds + gap_s after the previous), each deconvolved, then combined (median of 3 or more).
+    Returns {"problem": None or why the recording can't be used, "curve", "quality"}. Refused: a sample
+    rate under 44.1 kHz (a Bluetooth mic), a recording too short, a take missing or out of place (no sweep
+    heard: wrong output, muted Q-SYS), the lead silence missing (recording started too late), clipping
+    inside the sweeps, less than 20 dB above the room's noise, takes that differ by more than 3 dB or 1.5 dB
+    in level (the phone's automatic gain, a dropout, someone talking)."""
+    q = {"sample_rate": fs, "takes": 0}
+
+    def bad(why):
+        return {"problem": why, "quality": q}
+    if fs < 44100:
+        return bad(f"the mic records at {fs} Hz (a Bluetooth headset?): use the phone's own mic")
     x = resample(x, fs)
-    sweep_signal, inverse = sweep(seconds, level_db=level_db)
-    irs = impulses(x, inverse, repeats, len(sweep_signal))
-    curves = [response(ir) for ir in irs]
-    peak = float(np.max(np.abs(x))) if len(x) else 0.0
-    start = max(0, int(np.argmax(np.abs(x) > 0.5 * peak)) - int(0.5 * FS)) if peak else 0
-    quiet = x[:min(int(lead_s * 0.8 * FS), start)] if start > FS // 4 else None
-    q = quality(x[start:], quiet)
-    q.update({"sample_rate": fs, "takes": len(curves)})
-    if not curves:
-        return {"quality": q}
+    sw, inverse = sweep(seconds, f1=f1, level_db=level_db)
+    n, step = len(sw), int(round((seconds + gap_s) * FS))
+    if len(x) < (repeats - 1) * step + n + FS:
+        return bad("recording too short: keep recording until the end")
+    m = len(x) + len(inverse)
+    nfft = 1 << (m - 1).bit_length()
+    full = np.fft.irfft(np.fft.rfft(x, nfft) * np.fft.rfft(inverse, nfft), nfft)[:m]
+    env = np.abs(full)
+    tol = int(0.05 * FS)
+    best = None                                          # the schedule that fits the strongest peaks
+    k0 = int(np.argmax(env))
+    for j in range(repeats):
+        first = k0 - j * step
+        if first < n - 1 - tol:
+            continue
+        peaks = []
+        for i in range(repeats):
+            c = first + i * step
+            lo, hi = max(0, c - tol), min(len(env), c + tol)
+            peaks.append(lo + int(np.argmax(env[lo:hi])) if hi > lo else -1)
+        score = sum(env[p] for p in peaks if p >= 0)
+        if best is None or score > best[0]:
+            best = (score, peaks)
+    peaks = best[1] if best else []
+    top = env[k0]
+    found = [p for p in peaks if p >= 0 and env[p] >= 0.5 * top]
+    q["takes"] = len(found)
+    if len(found) < repeats:
+        return bad("sweeps not heard where expected: is the sound coming out in the room (PC output, Q-SYS "
+                   "gains and mutes)? Was the phone recording the whole time?")
+    starts = [p - (n - 1) for p in found]                 # where each sweep begins in the recording
+    noise = x[int(0.3 * FS):starts[0] - int(0.2 * FS)]
+    if len(noise) < int(0.5 * FS):
+        return bad("no silence before the first sweep: start recording before the sound")
+    inside = np.concatenate([x[s:s + n] for s in starts])
+    peak = float(np.max(np.abs(inside)))
+    q.update({"peak_dbfs": round(20 * math.log10(max(peak, 1e-9)), 1), "clipped": peak >= 0.99,
+              "snr_db": round(20 * math.log10(max(_rms(inside), 1e-12) / max(_rms(noise), 1e-12)), 1)})
+    if q["clipped"]:
+        return bad("clipped")
+    if q["snr_db"] < 20:
+        return bad("too quiet against the room's noise")
+    pre = int(pre_window(seconds, f1) * FS)
+    curves = [response(_window(full, p, pre, int(0.5 * FS))) for p in found]
     db = np.array([c["db"] for c in curves])
-    avg = 10 * np.log10(np.mean(10 ** (db / 10), axis=0))
-    f = np.array(curves[0]["freqs"])
-    band = (f >= PHONE_BAND[0]) & (f <= PHONE_BAND[1])
-    if len(curves) > 1:
-        q["takes_differ_db"] = round(float(np.max(np.std(db - db[:, [int(np.argmin(abs(f - 1000)))]], axis=0)[band])), 1)
-    return {"curve": {"freqs": curves[0]["freqs"], "db": [round(float(v), 2) for v in avg]}, "quality": q}
+    fr = np.array(curves[0]["freqs"])
+    band = (fr >= PHONE_BAND[0]) & (fr <= PHONE_BAND[1])
+    mid = (fr >= 500) & (fr <= 2000)
+    levels = db[:, mid].mean(axis=1)
+    shape = db - levels[:, None]
+    q["takes_differ_db"] = round(float(np.max(np.std(shape[:, band], axis=0))), 1) if len(db) > 1 else 0.0
+    q["level_differ_db"] = round(float(np.ptp(levels)), 1)
+    if q["takes_differ_db"] > 3 or q["level_differ_db"] > 1.5:
+        return bad("the takes differ: someone talked or moved, a dropout, or the phone changed its gain; "
+                   "measure again in silence")
+    comb = np.median(db, axis=0) if len(db) >= 3 else 10 * np.log10(np.mean(10 ** (db / 10), axis=0))
+    return {"problem": None, "quality": q,
+            "curve": {"freqs": curves[0]["freqs"], "db": [round(float(v), 2) for v in comb]}}
 
 
 def load_calibration(path: str) -> dict:
@@ -425,41 +538,72 @@ def _rows(r) -> dict:
     return {c["Name"]: c for c in (r or {}).get("Controls", [])}
 
 
+def _bool(v) -> bool:
+    return bool(v) and str(v).lower() not in ("0", "false", "0.0")
+
+
 async def eq_layout(qrc, component: str) -> dict:
     """Bands of a parametric EQ on the Core and whether it takes widths in octaves or Q."""
     rows = _rows(await qrc.controls(component))
     n = 0
     while f"frequency_{n + 1}" in rows:
         n += 1
-    if not n:
-        raise ValueError(f"{component} has no frequency_1: not a parametric EQ ({', '.join(sorted(rows)[:8])}…)")
-    return {"bands": n, "use_q": f"bandwidth_1" not in rows and f"q_factor_1" in rows, "rows": rows}
+    if not n or "gain_1" not in rows:
+        raise ValueError(f"{component} has no frequency_1 / gain_1: not a parametric EQ ({', '.join(sorted(rows)[:8])}…)")
+    use_q = "bandwidth_1" not in rows and "q_factor_1" in rows
+    if "bandwidth_1" not in rows and "q_factor_1" not in rows:
+        raise ValueError(f"{component}: no bandwidth_1 nor q_factor_1")
+    return {"bands": n, "use_q": use_q, "rows": rows}
 
 
-async def eq_apply(qrc, component: str, filters: list[dict], session: dict) -> dict:
-    """Write the filters into the EQ, after keeping what it held (session['before'][component]) the first time,
-    so eq_revert always goes back to the EQ as it was before any assisted correction."""
+def free_bands(before: dict, n: int) -> list[int]:
+    """Bands the correction may use: bypassed or flat when the EQ was first changed. The others (a
+    manufacturer preset, earlier tuning) stay as they are: they were on during the measurement."""
+    return [i for i in range(1, n + 1)
+            if _bool(before.get(f"bypass_{i}")) or abs(float(before.get(f"gain_{i}") or 0)) < 0.05]
+
+
+async def eq_apply(qrc, component: str, filters: list[dict], session: dict, save=None) -> dict:
+    """Write the filters into the EQ's free bands. What the EQ held is kept in session['before'][component]
+    the first time, and saved (save(session)) BEFORE anything is written, so eq_revert can always go back.
+    A later apply reuses the same free bands: it replaces the previous correction, never the preset."""
     lay = await eq_layout(qrc, component)
-    values = eq_values(filters, lay["bands"], lay["use_q"])
+    rows = lay["rows"]
     keep = session.setdefault("before", {})
     if component not in keep:
-        names = [k for k in lay["rows"] if k.split("_")[0] in ("frequency", "gain", "bandwidth", "q", "bypass")]
-        keep[component] = {k: lay["rows"][k].get("Value") for k in names}
+        names = [k for k in rows if k.rsplit("_", 1)[0] in ("frequency", "gain", "bandwidth", "q_factor", "bypass")]
+        keep[component] = {k: rows[k].get("Value") for k in names}
+        if save:
+            save(session)
+    free = free_bands(keep[component], lay["bands"])
+    notes = []
+    if len(filters) > len(free):
+        notes.append(f"only {len(free)} free bands: the {len(filters) - len(free)} smallest corrections left out")
+        filters = sorted(filters, key=lambda x: -abs(x["gain"]))[:len(free)]
+    if "bypass" in rows and _bool(rows["bypass"].get("Value")):
+        notes.append(f"{component} is bypassed: the correction is written but not heard until bypass is off")
+    values = eq_values(filters, lay["bands"], lay["use_q"], free)
+    missing = [k for k in values if k not in rows]
+    if missing:
+        raise ValueError(f"{component} has no {', '.join(missing[:4])}: nothing written")
     await qrc.set_many(component, [{"Name": k, "Value": v} for k, v in values.items()])
-    session.setdefault("applied", {})[component] = {"filters": filters, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    session.setdefault("applied", {})[component] = {"filters": filters, "bands": free,
+                                                     "at": time.strftime("%Y-%m-%d %H:%M:%S")}
     back = _rows(await qrc.get(component, list(values)))
-    off = [k for k, v in values.items() if k in back and isinstance(v, (int, float)) and not isinstance(v, bool)
-           and abs(float(back[k].get("Value", 0)) - v) > max(0.05, abs(v) * 0.02)]
-    return {"component": component, "bands": lay["bands"], "written": values, "read_back_differs": off}
+    off = [k for k, v in values.items() if isinstance(v, (int, float)) and not isinstance(v, bool)
+           and (k not in back or abs(float(back[k].get("Value", 0)) - v) > max(0.05, abs(v) * 0.02))]
+    return {"component": component, "host": getattr(qrc, "host", "?"), "bands": free, "written": values,
+            "read_back_differs": off, "notes": notes}
 
 
 async def eq_revert(qrc, component: str, session: dict) -> dict:
     before = (session.get("before") or {}).get(component)
     if not before:
         raise ValueError(f"nothing kept for {component}: it was never changed from this session")
-    await qrc.set_many(component, [{"Name": k, "Value": v} for k, v in before.items()])
+    await qrc.set_many(component, [{"Name": k, "Value": v} for k, v in before.items() if v is not None])
     session.get("applied", {}).pop(component, None)
-    return {"component": component, "restored": before}
+    session["before"].pop(component, None)            # the next apply keeps the EQ as it is then
+    return {"component": component, "host": getattr(qrc, "host", "?"), "restored": before}
 
 
 # ---- a page to follow the session on a phone or a laptop -------------------------------------------
