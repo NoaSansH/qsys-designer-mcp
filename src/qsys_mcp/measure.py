@@ -228,9 +228,11 @@ def save(path: str, session: dict) -> None:
     os.replace(tmp, path)
 
 
-def grid(width_m: float, depth_m: float, count: int = 6, margin_m: float = 1.0) -> list[dict]:
-    """Measurement positions spread over a zone (metres from its front-left corner), off the walls and
-    staggered so no two share a row and a column."""
+def grid(width_m: float, depth_m: float, count: int = 6, margin_m: float = 1.0,
+         speakers: list[dict] | None = None, keep_away_m: float = 1.5) -> list[dict]:
+    """Measurement positions spread over a zone (metres from its front-left corner, the front being the
+    screen's wall), off the walls, staggered so no two share a row and a column, and at least keep_away_m
+    from each speaker ({"x_m", "y_m"}): right next to one, the mic hears the speaker, not the room."""
     cols = max(1, round(math.sqrt(count * width_m / max(depth_m, 0.1))))
     rows = max(1, math.ceil(count / cols))
     out = []
@@ -240,6 +242,15 @@ def grid(width_m: float, depth_m: float, count: int = 6, margin_m: float = 1.0) 
                 break
             x = margin_m + (width_m - 2 * margin_m) * (c + 0.5 + (0.25 if r % 2 else -0.25) / cols) / cols
             y = margin_m + (depth_m - 2 * margin_m) * (r + 0.5) / rows
+            for sp in speakers or []:
+                dx, dy = x - sp["x_m"], y - sp["y_m"]
+                d = math.hypot(dx, dy)
+                if d < keep_away_m:
+                    if d < 0.01:
+                        dx, dy, d = 0.0, 1.0, 1.0
+                    x, y = sp["x_m"] + dx / d * keep_away_m, sp["y_m"] + dy / d * keep_away_m
+            x = min(max(x, margin_m * 0.6), width_m - margin_m * 0.6)
+            y = min(max(y, margin_m * 0.6), depth_m - margin_m * 0.6)
             out.append({"name": f"P{len(out) + 1}", "x_m": round(x, 2), "y_m": round(y, 2)})
     return out
 

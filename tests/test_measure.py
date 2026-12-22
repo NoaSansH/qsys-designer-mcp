@@ -141,3 +141,11 @@ def test_phone_limits_keep_corrections_gentle():
     fit = measure.fit(c, low=100, high=8000, max_boost=2, max_cut=-8)
     assert all(-8 <= x["gain"] <= 2 for x in fit["filters"])
     assert all(100 <= x["frequency"] <= 8000 for x in fit["filters"])
+
+
+def test_grid_keeps_away_from_the_speakers():
+    import math
+    spk = [{"x_m": 3.0, "y_m": 2.0}, {"x_m": 7.0, "y_m": 2.0}]
+    pts = measure.grid(10, 8, 6, speakers=spk)
+    assert all(math.hypot(p["x_m"] - s["x_m"], p["y_m"] - s["y_m"]) >= 1.49 for p in pts for s in spk)
+    assert all(0 < p["x_m"] < 10 and 0 < p["y_m"] < 8 for p in pts)

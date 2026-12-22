@@ -100,7 +100,8 @@ small{{color:#9aa0a6;max-width:520px;line-height:1.5}}</style></head><body>
 
 
 class PhoneServer:
-    """The page and its few endpoints, on a background thread. callbacks: state(), play(pos) -> seconds,
+    """The page and its few endpoints, on a background thread. callbacks: state(), setup(json body),
+    play(pos) -> seconds,
     upload(pos, path) -> dict, fit() -> dict, apply() -> dict, revert() -> dict."""
 
     def __init__(self, callbacks: dict, port: int = 8443, folder: str | None = None, ip: str | None = None,
@@ -147,6 +148,11 @@ class PhoneServer:
                             return self._send(200, srv.cb["upload"](q.get("pos", ""), path))
                         finally:
                             os.remove(path)
+                    if method == "POST" and u.path == "/setup":
+                        n = int(self.headers.get("Content-Length", 0))
+                        if not 0 < n <= 65536:
+                            return self._send(413, {"error": "réglages vides"})
+                        return self._send(200, srv.cb["setup"](json.loads(self.rfile.read(n))))
                     if method == "POST" and u.path in ("/fit", "/apply", "/revert"):
                         return self._send(200, srv.cb[u.path[1:]]())
                     return self._send(404, {"error": "inconnu"})
@@ -187,54 +193,96 @@ PAGE = r"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes"><title>Égalisation</title><style>
 *{box-sizing:border-box}body{font:17px -apple-system,system-ui,sans-serif;margin:0;padding:16px 16px 40px;background:#111418;color:#e8eaed}
-h1{font-size:21px;margin:4px 0 2px}.sub{color:#9aa0a6;font-size:15px;margin-bottom:12px}
-svg{width:100%;background:#1a1e24;border-radius:12px;margin:6px 0 12px;touch-action:manipulation}
-.plan rect{fill:none;stroke:#5f6368;stroke-width:2}.plan text{fill:#fff;font-size:12px;text-anchor:middle;pointer-events:none}
-.plan .front{fill:#9aa0a6}.p circle{fill:#3c4043;stroke:#111418;stroke-width:2}.p.done circle{fill:#1e8e3e}
+h1{font-size:21px;margin:4px 0 2px}.sub{color:#9aa0a6;font-size:15px;margin-bottom:10px}
+svg{width:100%;background:#1a1e24;border-radius:12px;margin:6px 0 8px;touch-action:manipulation}
+.plan rect.room{fill:none;stroke:#5f6368;stroke-width:2}.plan text{fill:#fff;font-size:12px;text-anchor:middle;pointer-events:none}
+.plan .screen{stroke:#8ab4f8;stroke-width:6;stroke-linecap:round}.plan .stext{fill:#8ab4f8}
+.plan .spk rect{fill:#fbbc04}.plan .spk text{fill:#111;font-size:10px;font-weight:700}
+.p circle{fill:#3c4043;stroke:#111418;stroke-width:2}.p.done circle{fill:#1e8e3e}
 .p.odd circle{fill:#e37400}.p.cur circle{stroke:#8ab4f8;stroke-width:4}
 button{width:100%;font:600 19px -apple-system,system-ui;padding:18px;border:0;border-radius:14px;margin:6px 0;color:#fff;background:#1a73e8}
-button.alt{background:#3c4043}button.warn{background:#b3261e}button:disabled{opacity:.45}
-.msg{min-height:26px;margin:8px 0;font-size:16px}.ok{color:#81c995}.bad{color:#f28b82}
+button.alt{background:#3c4043}button.warn{background:#b3261e}button.small{font-size:16px;padding:12px}button:disabled{opacity:.45}
+button.on{background:#fbbc04;color:#111}
+.msg{min-height:26px;margin:8px 0;font-size:16px}.ok{color:#81c995}.bad{color:#f28b82}.where{color:#8ab4f8;font-size:16px;min-height:22px}
 .chart line{stroke:#2a2f36}.chart text{fill:#9aa0a6;font-size:10px}polyline{fill:none;stroke-width:2}
 .avg{stroke:#fff}.pred{stroke:#81c995;stroke-dasharray:6 4}table{width:100%;border-collapse:collapse;font-size:15px}
 td{padding:6px 4px;border-bottom:1px solid #2a2f36}.hide{display:none}.big{font-size:44px;font-weight:700;text-align:center;margin:10px 0}
+.row{display:flex;gap:10px}.row label{flex:1;font-size:14px;color:#9aa0a6}
+input{width:100%;font:600 20px -apple-system,system-ui;padding:12px;border-radius:10px;border:1px solid #3c4043;background:#1a1e24;color:#fff;margin-top:4px}
+.panel{background:#171b21;border-radius:14px;padding:12px;margin:6px 0}
 </style></head><body>
 <h1 id="zone">Égalisation</h1><div class="sub" id="sub"></div>
+<div id="setup" class="panel hide">
+  <div class="row"><label>Largeur (m)<input id="w" type="number" inputmode="decimal" min="2" step="0.5"></label>
+  <label>Profondeur (m)<input id="d" type="number" inputmode="decimal" min="2" step="0.5"></label>
+  <label>Points<input id="n" type="number" inputmode="numeric" min="2" max="12"></label></div>
+  <button id="spkmode" class="alt small">Placer les enceintes (touche le plan)</button>
+  <button id="save" class="small">Valider la salle</button>
+</div>
 <svg id="plan" class="plan"></svg>
-<div class="msg" id="msg">Touche un point sur le plan pour le choisir, pose l'iPhone à hauteur d'oreille, micro (en bas) vers les enceintes.</div>
+<div class="where" id="where"></div>
+<div class="msg" id="msg"></div>
 <div id="count" class="big hide"></div>
-<button id="go">Mesurer</button>
-<button id="fit" class="alt">Calculer l'égalisation</button>
+<div id="measure"><button id="go">Mesurer</button><button id="fit" class="alt">Calculer l'égalisation</button>
+<button id="room" class="alt small">La salle (taille, enceintes)</button></div>
 <div id="result" class="hide"><svg id="chart" class="chart" viewBox="0 0 600 260"></svg><table id="filters"></table>
 <button id="apply">Appliquer sur le Q-SYS</button><button id="revert" class="warn hide">Annuler : remettre comme avant</button></div>
 <script>
 const K="__TOKEN__", q=(p)=>p+(p.includes("?")?"&":"?")+"k="+K;
-let S=null, cur=null, busy=false;
-const $=(id)=>document.getElementById(id);
+let S=null, cur=null, busy=false, editing=false, placing=false, spk=[];
+const $=(id)=>document.getElementById(id), fmt=(v)=>v.toFixed(1).replace(".",",");
 function msg(t,c){const m=$("msg");m.textContent=t;m.className="msg "+(c||"");}
 async function api(path,opt){const r=await fetch(q(path),opt);const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j;}
 function el(tag,attrs,text){const e=document.createElementNS("http://www.w3.org/2000/svg",tag);for(const k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function size(){return editing?[+$("w").value||8,+$("d").value||6]:(S.size||[8,6]);}
 function draw(){
   $("zone").textContent="Égalisation : "+S.zone;
   const done=new Set(S.done), odd=new Set(S.outliers||[]);
-  $("sub").textContent=S.done.length+" / "+S.positions.length+" points mesurés · niveau "+S.level+" dBFS";
-  const [w,d]=S.size, sc=320/Math.max(w,d), P=$("plan");
-  P.setAttribute("viewBox",`-12 -30 ${w*sc+24} ${d*sc+42}`);P.replaceChildren();
-  P.append(el("rect",{x:0,y:0,width:w*sc,height:d*sc}),el("text",{class:"front",x:w*sc/2,y:-12},"AVANT (écran)"));
-  for(const p of S.positions){
+  $("sub").textContent=S.size?(fmt(S.size[0])+" × "+fmt(S.size[1])+" m · "+S.done.length+" / "+S.positions.length+" points · niveau "+S.level+" dBFS"):"Commence par la taille de la salle.";
+  const [w,d]=size(), sc=320/Math.max(w,d), P=$("plan");
+  P.setAttribute("viewBox",`-14 -34 ${w*sc+28} ${d*sc+48}`);P.replaceChildren();
+  P.append(el("rect",{class:"room",x:0,y:0,width:w*sc,height:d*sc}),
+           el("line",{class:"screen",x1:w*sc*0.3,y1:0,x2:w*sc*0.7,y2:0}),el("text",{class:"stext",x:w*sc/2,y:-12},"ÉCRAN (avant)"));
+  for(const s of (editing?spk:S.speakers||[])){const g=el("g",{class:"spk"});
+    g.append(el("rect",{x:s.x_m*sc-11,y:s.y_m*sc-8,width:22,height:16,rx:3}),el("text",{x:s.x_m*sc,y:s.y_m*sc+4},"HP"));P.append(g);}
+  if(!editing)for(const p of S.positions){
     const g=el("g",{class:"p"+(done.has(p.name)?" done":"")+(odd.has(p.name)?" odd":"")+(p.name===cur?" cur":"")});
     g.append(el("circle",{cx:p.x_m*sc,cy:p.y_m*sc,r:17}),el("text",{x:p.x_m*sc,y:p.y_m*sc+4},p.name));
     g.addEventListener("click",()=>{if(!busy){cur=p.name;draw();}});P.append(g);
   }
+  const p=S.positions.find(x=>x.name===cur);
+  $("where").textContent=(!editing&&p)?`${p.name} : ${fmt(p.x_m)} m du mur de gauche, ${fmt(p.y_m)} m de l'écran. iPhone à 1,20 m du sol, micro (en bas) vers l'avant.`:"";
+  $("setup").classList.toggle("hide",!editing);$("measure").classList.toggle("hide",editing);
   $("go").textContent="Mesurer "+(cur||"");$("go").disabled=busy||!cur;
   $("fit").disabled=busy||S.done.length<2;
   $("revert").classList.toggle("hide",!S.applied);
+  $("spkmode").classList.toggle("on",placing);
+  $("spkmode").textContent=placing?"Touche le plan pour poser / retirer une enceinte · Fini":"Placer les enceintes ("+spk.length+")";
 }
+$("plan").addEventListener("click",(e)=>{
+  if(!editing||!placing)return;
+  const P=$("plan"),pt=P.createSVGPoint();pt.x=e.clientX;pt.y=e.clientY;const m=pt.matrixTransform(P.getScreenCTM().inverse());
+  const [w,d]=size(),sc=320/Math.max(w,d),x=m.x/sc,y=m.y/sc;if(x<0||y<0||x>w||y>d)return;
+  const i=spk.findIndex(s=>Math.hypot(s.x_m-x,s.y_m-y)<0.6);
+  if(i>=0)spk.splice(i,1);else spk.push({x_m:Math.round(x*10)/10,y_m:Math.round(y*10)/10});draw();
+});
+for(const id of ["w","d"])$(id).addEventListener("input",()=>draw());
+function openSetup(){editing=true;placing=false;const [w,d]=S.size||["",""];$("w").value=w;$("d").value=d;$("n").value=S.count||6;
+  spk=(S.speakers||[]).map(s=>({...s}));draw();msg("Taille de la salle vue du fond, l'écran devant. Pose les enceintes si tu veux : les points restent à 1,5 m d'elles.");}
+$("room").addEventListener("click",openSetup);
+$("spkmode").addEventListener("click",()=>{placing=!placing;draw();});
+$("save").addEventListener("click",async()=>{
+  const body={width:+$("w").value,depth:+$("d").value,count:+$("n").value,speakers:spk};
+  try{S=await api("/setup",{method:"POST",body:JSON.stringify(body)});}
+  catch(e){if(e.message.includes("confirme")&&confirm("Des points sont déjà mesurés. Tout recommencer ?")){body.reset=true;S=await api("/setup",{method:"POST",body:JSON.stringify(body)});}
+    else{msg("Erreur : "+e.message,"bad");return;}}
+  editing=false;placing=false;cur=null;nextPoint();draw();msg("Va sur "+cur+" et appuie sur Mesurer.","ok");
+});
 function nextPoint(){const done=new Set(S.done);const n=S.positions.find(p=>!done.has(p.name));cur=n?n.name:cur;}
 async function load(){S=await api("/state");if(!cur)nextPoint();draw();}
 
 // raw mic samples, no processing (echo cancelling, noise reduction and automatic gain off)
-async function record(seconds,onTick){
+async function record(){
   const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1}});
   const ctx=new (window.AudioContext||window.webkitAudioContext)();await ctx.resume();
   const src=ctx.createMediaStreamSource(stream), node=ctx.createScriptProcessor(4096,1,1), chunks=[];
@@ -288,5 +336,5 @@ $("apply").addEventListener("click",async()=>{busy=true;draw();
 $("revert").addEventListener("click",async()=>{busy=true;draw();
   try{await api("/revert",{method:"POST"});msg("Remis comme avant.","ok");}catch(e){msg("Erreur : "+e.message,"bad");}
   busy=false;await load();});
-load().catch(e=>msg("Erreur : "+e.message,"bad"));
+load().then(()=>{if(!S.size)openSetup();else msg("Va sur "+cur+" et appuie sur Mesurer.");}).catch(e=>msg("Erreur : "+e.message,"bad"));
 </script></body></html>"""

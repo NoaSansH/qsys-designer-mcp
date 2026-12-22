@@ -1201,9 +1201,9 @@ _phone = None          # the phone page's server, while one runs
 
 
 @tool(PLAYS_SOUND)
-async def eq_phone(zone: str, eq_component: str, width_m: float, depth_m: float, positions: int = 6,
-                   output_device: str | int | None = None, speaker_low_hz: float = 60.0, port: int = 8443,
-                   open_qr: bool = True) -> dict:
+async def eq_phone(zone: str, eq_component: str, width_m: float | None = None, depth_m: float | None = None,
+                   positions: int = 6, speakers: list[dict] | None = None, output_device: str | int | None = None,
+                   speaker_low_hz: float = 60.0, port: int = 8443, open_qr: bool = True) -> dict:
     """The whole assisted EQ from the user's phone (an iPhone is enough, no measurement mic): opens on this
     PC a page with a QR code; the user scans it and does everything on the phone: tap a position on the
     room's plan, Mesurer (the phone records while this PC plays the sweeps into Q-SYS, through
@@ -1212,7 +1212,11 @@ async def eq_phone(zone: str, eq_component: str, width_m: float, depth_m: float,
     stays on the Core). Levels: from -40 dBFS, raised by 6 dB by itself when a take is too quiet, never above
     -10. Corrections stay within the phone mic's trusted band (100 Hz-8 kHz, -8/+2 dB). Applying needs the
     qrc_* tools on the zone's Core (qrc_connect(..., allow_changes=True) on a real Core, which the user must
-    have asked for). Calling it again stops the previous page. eq_phone_stop ends it."""
+    have asked for). The room's size and its speakers ({"x_m", "y_m"} from the front-left corner, the front
+    being the screen's wall) can be given here or set on the phone ("La salle": size, number of points, tap
+    the plan to place the speakers); points keep 1.5 m away from the speakers, and the phone shows how far
+    each point is from the left wall and from the front. Calling it again stops the previous page.
+    eq_phone_stop ends it."""
     import asyncio
     import threading
     import webbrowser
@@ -1226,8 +1230,13 @@ async def eq_phone(zone: str, eq_component: str, width_m: float, depth_m: float,
     if os.path.exists(path):
         s = measure.load(path)
     else:
-        s = {"zone": zone, "eq_component": eq_component, "size_m": [width_m, depth_m],
-             "speaker_low_hz": speaker_low_hz, "positions": measure.grid(width_m, depth_m, positions), "curves": []}
+        s = {"zone": zone, "eq_component": eq_component, "size_m": None, "speakers": speakers or [],
+             "speaker_low_hz": speaker_low_hz, "count": positions, "positions": [], "curves": []}
+    if width_m and depth_m and not s["curves"]:
+        s["size_m"], s["count"] = [width_m, depth_m], positions
+        if speakers is not None:
+            s["speakers"] = speakers
+        s["positions"] = measure.grid(width_m, depth_m, positions, speakers=s.get("speakers"))
     s.setdefault("phone", {"level_dbfs": -40.0, "seconds": 6.0, "repeats": 3, "lead_s": 3.0})
     s["eq_component"] = eq_component
     measure.save(path, s)
@@ -1237,7 +1246,8 @@ async def eq_phone(zone: str, eq_component: str, width_m: float, depth_m: float,
     def state():
         x = measure.load(path)
         prop = x.get("proposal") or {}
-        return {"zone": x["zone"], "size": x["size_m"], "positions": x["positions"],
+        return {"zone": x["zone"], "size": x.get("size_m"), "positions": x["positions"],
+                "speakers": x.get("speakers", []), "count": x.get("count", len(x["positions"]) or 6),
                 "done": [c["name"] for c in x["curves"]], "level": x["phone"]["level_dbfs"],
                 "outliers": [o["position"] for o in (prop.get("average") or {}).get("outliers", [])],
                 "applied": bool((x.get("applied") or {}).get(x["eq_component"]))}
@@ -1286,6 +1296,21 @@ async def eq_phone(zone: str, eq_component: str, width_m: float, depth_m: float,
                 if q.get("takes_differ_db", 0) > 2 else None)
         return {"kept": True, "warning": warn, **q}
 
+    def setup(body):
+        x = measure.load(path)
+        w, d, n = float(body["width"]), float(body["depth"]), int(body.get("count", 6))
+        if not (2 <= w <= 200 and 2 <= d <= 200 and 2 <= n <= 12):
+            raise ValueError("salle de 2 à 200 m, 2 à 12 points")
+        spk = [{"x_m": round(float(p["x_m"]), 2), "y_m": round(float(p["y_m"]), 2)} for p in body.get("speakers", [])][:16]
+        changed = x.get("size_m") != [w, d] or x.get("speakers", []) != spk or x.get("count") != n
+        if changed and x["curves"] and not body.get("reset"):
+            raise ValueError("des points sont déjà mesurés : confirme pour tout recommencer")
+        if changed:
+            x.update({"size_m": [w, d], "count": n, "speakers": spk, "positions": measure.grid(w, d, n, speakers=spk),
+                      "curves": [], "proposal": None})
+            measure.save(path, x)
+        return state()
+
     def fit():
         bands = 6
         try:                    # as many filters as the zone's EQ has bands, when the Core answers
@@ -1314,8 +1339,8 @@ async def eq_phone(zone: str, eq_component: str, width_m: float, depth_m: float,
     def revert():
         return on_core(lambda x: measure.eq_revert(qrc, x["eq_component"], x))
 
-    _phone = eqphone.PhoneServer({"state": state, "play": play, "upload": upload, "fit": fit, "apply": apply,
-                                  "revert": revert}, port=port, folder=EQ_DIR)
+    _phone = eqphone.PhoneServer({"state": state, "setup": setup, "play": play, "upload": upload, "fit": fit,
+                                  "apply": apply, "revert": revert}, port=port, folder=EQ_DIR)
     qr = os.path.join(EQ_DIR, "eq-phone.html")
     with open(qr, "w", encoding="utf-8") as fh:
         fh.write(eqphone.qr_page(_phone.url, zone, [_phone.url_for(a) for a in _phone.ips[1:]]))
